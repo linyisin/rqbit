@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-27: a wasted_bytes counter
+// (qBittorrent's "session waste": redundant blocks and pieces that failed the hash check).
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
@@ -16,7 +20,8 @@ gen_stats!(SessionCountersAtomic SessionCountersSnapshot, [
     fetched_bytes u64,
     uploaded_bytes u64,
     blocked_incoming u64,
-    blocked_outgoing u64
+    blocked_outgoing u64,
+    wasted_bytes u64
 ], []);
 
 pub struct SessionStats {

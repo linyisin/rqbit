@@ -30,6 +30,8 @@
 //     (crate::connection_limit, Session::set_connection_limits).
 //   - 2026-11-22: disconnect_peers (a new IP filter, Session::set_ip_filter).
 //   - 2026-11-27: peer exchange can also be turned off for one torrent (PeerSources).
+//   - 2026-11-27: wasted bytes (redundant blocks, failed pieces) count in the session's
+//     wasted_bytes (libtorrent's recv_redundant_bytes + recv_failed_bytes).
 //   - 2026-11-26: blocked outgoing peers and disconnected ones are reported to the session
 //     (Session::take_blocked_peers).
 //   - 2026-11-24: the session's rate limits can skip uTP and local network peers
@@ -1504,6 +1506,8 @@ fn write_to_disk(
                     "in-flight piece {} was stolen by {}, ignoring",
                     chunk_info.piece_index, inflight.peer
                 );
+                // qbt-rs: redundant block (another peer has the piece now).
+                state.session_stats.counters.wasted_bytes.fetch_add(piece.len() as u64, Ordering::Relaxed);
                 return Ok(());
             }
             None => {
@@ -1511,6 +1515,7 @@ fn write_to_disk(
                     "in-flight piece {} not found. it was probably completed by someone else",
                     chunk_info.piece_index
                 );
+                state.session_stats.counters.wasted_bytes.fetch_add(piece.len() as u64, Ordering::Relaxed);
                 return Ok(());
             }
         };
@@ -1629,6 +1634,12 @@ fn write_to_disk(
                 .lock_write("mark_piece_broken")
                 .get_pieces_mut()?
                 .mark_piece_hash_failed(chunk_info.piece_index);
+            // qbt-rs: the whole piece failed the hash check and is wasted.
+            state
+                .session_stats
+                .counters
+                .wasted_bytes
+                .fetch_add(u64::from(state.lengths.piece_length(chunk_info.piece_index)), Ordering::Relaxed);
             state.new_pieces_notify.notify_waiters();
             anyhow::bail!("i am probably a bogus peer. dying.")
         }
@@ -2610,6 +2621,12 @@ impl PeerHandler {
                     RemoveInflightRequestResult::Expected => Ok(true),
                     RemoveInflightRequestResult::LateCanceled => {
                         trace!(?piece, "peer sent us a chunk we did not ask for");
+                        // qbt-rs: a block we no longer wanted is wasted.
+                        self.state
+                            .session_stats
+                            .counters
+                            .wasted_bytes
+                            .fetch_add(piece.len() as u64, Ordering::Relaxed);
                         Ok(false)
                     }
                     RemoveInflightRequestResult::Unexpected => anyhow::bail!(
