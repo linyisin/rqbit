@@ -119,6 +119,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "approx"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2400,6 +2409,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -3072,7 +3082,7 @@ dependencies = [
  "librqbit-utp",
  "lru",
  "memmap2",
- "metrics-exporter-prometheus",
+ "metrics-exporter-prometheus 0.18.3",
  "mime_guess",
  "netdev",
  "nix",
@@ -3347,15 +3357,19 @@ dependencies = [
 [[package]]
 name = "librqbit-utp"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f3bfdc73944bc76cab24d5690a98816770040a654c449edf5ff2b9ba22626aa"
 dependencies = [
+ "anyhow",
+ "approx",
  "bitvec",
+ "clap",
  "dontfrag",
+ "futures",
  "lazy_static",
  "libc",
  "librqbit-dualstack-sockets",
+ "libutp-rs2",
  "metrics",
+ "metrics-exporter-prometheus 0.17.2",
  "parking_lot",
  "rand 0.9.5",
  "ringbuf",
@@ -3365,6 +3379,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3375,6 +3390,35 @@ checksum = "b1f111c8c41e7c61a49cd34e44c7619462967221a6443b0ec299e0ac30cfb9b1"
 dependencies = [
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "libutp-rs2"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb95f71656f6d2994fcf0b9e2355da808766a3f6685e866a42329c3932a1e4e5"
+dependencies = [
+ "anyhow",
+ "bstr",
+ "futures",
+ "lazy_static",
+ "libutp-rs2-sys",
+ "os_socketaddr",
+ "parking_lot",
+ "ringbuf",
+ "socket2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "libutp-rs2-sys"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b68e490d6da2c252b7822d4eb834bca3ac3fb1c304e7d4f5b2b64202a4a7d027"
+dependencies = [
+ "cc",
+ "libc",
 ]
 
 [[package]]
@@ -3534,6 +3578,27 @@ checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
 dependencies = [
  "portable-atomic",
  "rapidhash",
+]
+
+[[package]]
+name = "metrics-exporter-prometheus"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b166dea96003ee2531cf14833efedced545751d800f03535801d833313f8c15"
+dependencies = [
+ "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "indexmap 2.14.2",
+ "ipnet",
+ "metrics",
+ "metrics-util",
+ "quanta",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4233,6 +4298,16 @@ checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "os_socketaddr"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa149f3ec09cadeb41968390fcd71e6ea038a9a373d1d4eb070f4d9484d4b244"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
@@ -4984,7 +5059,7 @@ dependencies = [
  "librqbit-dualstack-sockets",
  "librqbit-upnp-serve",
  "mdns-sd",
- "metrics-exporter-prometheus",
+ "metrics-exporter-prometheus 0.18.3",
  "openssl",
  "parking_lot",
  "parse_duration",
@@ -5012,7 +5087,7 @@ dependencies = [
  "http",
  "librqbit",
  "librqbit-dualstack-sockets",
- "metrics-exporter-prometheus",
+ "metrics-exporter-prometheus 0.18.3",
  "parking_lot",
  "serde",
  "serde_derive",

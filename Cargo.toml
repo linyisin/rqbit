@@ -14,6 +14,7 @@ members = [
     "crates/upnp",
     "crates/tracker_comms",
     "crates/upnp-serve",
+    "crates/librqbit-utp",
     "desktop/src-tauri",
 ]
 
@@ -110,7 +111,7 @@ itertools = "0.15"
 leaky-bucket = "1.1"
 libc = "0.2"
 librqbit-dualstack-sockets = "0.7"
-librqbit-utp = "0.7"
+librqbit-utp = { path = "crates/librqbit-utp", version = "0.7" }
 lru = "0.18"
 mdns-sd = "0.21"
 memchr = "2"
