@@ -1,3 +1,8 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: after the check, the
+// files get the names DiskOptions asks for (".!qB" extension, ".unwanted" folder) and are
+// preallocated if it says so.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{
     sync::{
         Arc,
@@ -246,6 +251,26 @@ impl TorrentStateInitializing {
             &self.metadata.file_infos,
         )
         .context("error creating chunk tracker")?;
+        // qbt-rs: which files are selected, and the names they should have on disk now that
+        // it's known which of them are complete.
+        let mut chunk_tracker = chunk_tracker;
+        chunk_tracker.set_selected_files(
+            self.only_files
+                .as_ref()
+                .map(|o| o.iter().copied().collect()),
+        );
+        let disk_options = self
+            .shared
+            .session
+            .upgrade()
+            .map(|s| s.disk_options())
+            .unwrap_or_default();
+        super::sync_file_names(
+            &*self.files,
+            &self.metadata.file_infos,
+            &chunk_tracker,
+            disk_options,
+        );
 
         let hns = chunk_tracker.get_hns();
 
@@ -272,7 +297,13 @@ impl TorrentStateInitializing {
                         if fi.attrs.padding {
                             continue;
                         }
-                        if let Err(err) = self.files.ensure_file_length(idx, fi.len) {
+                        // qbt-rs: or reserve the space too (qBittorrent's preallocation).
+                        let result = if disk_options.preallocate {
+                            self.files.preallocate(idx, fi.len)
+                        } else {
+                            self.files.ensure_file_length(idx, fi.len)
+                        };
+                        if let Err(err) = result {
                             warn!(
                                 id=?self.shared.id, info_hash = ?self.shared.info_hash,
                                 "Error setting length for file {:?} to {}: {:#?}",

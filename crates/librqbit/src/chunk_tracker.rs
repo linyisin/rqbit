@@ -1,6 +1,7 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-22: mark_chunk_downloaded() takes
 // the chunk the caller already validated (BitTorrent v2 blocks at the end of a file are shorter);
 // iter_queued_piece_ids() for the piece picker.
+// 2026-12-25: remembers which files are selected (is_file_selected()), for the ".unwanted" folder.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::collections::HashSet;
@@ -39,6 +40,11 @@ pub struct ChunkTracker {
 
     // How many bytes do we have per each file.
     per_file_bytes: Vec<u64>,
+
+    // qbt-rs: the files the user selected (None = all). Set with set_selected_files() and
+    // update_only_files().
+    // Behind an Arc: the paused state holds a ChunkTracker, and must not get much larger.
+    selected_files: Option<std::sync::Arc<HashSet<usize>>>,
 
     lengths: Lengths,
 
@@ -181,6 +187,7 @@ impl ChunkTracker {
             have: have_pieces,
             hns: HaveNeededSelected::default(),
             per_file_bytes: vec![0; file_infos.len()],
+            selected_files: None,
         };
         ct.recalculate_per_file_bytes(file_infos);
         ct.hns = ct.calc_hns();
@@ -342,6 +349,7 @@ impl ChunkTracker {
             file_infos,
         );
         let prev_selected = std::mem::replace(&mut self.selected, selected);
+        self.selected_files = Some(std::sync::Arc::new(new_only_files.clone()));
 
         // prev_selected=false and selected=true and have=false: requeue the piece
         {
@@ -375,6 +383,19 @@ impl ChunkTracker {
 
         self.hns = self.calc_hns();
         Ok(self.hns)
+    }
+
+    /// qbt-rs: which files are selected; `None` = all of them. Only remembered here, the
+    /// selected pieces are what decides what's downloaded.
+    pub(crate) fn set_selected_files(&mut self, files: Option<HashSet<usize>>) {
+        self.selected_files = files.map(std::sync::Arc::new);
+    }
+
+    /// qbt-rs: whether the user selected this file for download.
+    pub(crate) fn is_file_selected(&self, file_id: usize) -> bool {
+        self.selected_files
+            .as_ref()
+            .is_none_or(|f| f.contains(&file_id))
     }
 
     pub(crate) fn get_selected_pieces(&self) -> &BF {

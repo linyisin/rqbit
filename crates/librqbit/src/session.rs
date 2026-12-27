@@ -39,6 +39,14 @@
 //   - 2026-11-27: AddTorrentOptions::content_layout (qBittorrent's torrent content layout);
 //     move_storage() keeps the torrent's own folder whatever the layout (content_root); the old
 //     get_default_subfolder_for_torrent() helper went away (content_root_for_layout replaces it).
+//   - 2026-12-25: SessionOptions::disk / set_disk_options(): ".!qB" extension for incomplete
+//     files, ".unwanted" folder, preallocation. move_storage() and deleting a torrent's files
+//     find the files under any of those names.
+//   - 2026-12-26: a duplicate is found before a magnet link's metadata is fetched, and
+//     AddTorrentOptions::merge_trackers_on_duplicate adds the new source's trackers and web seeds
+//     to the torrent already in the session (qBittorrent's "Merge trackers to existing torrent").
+//   - 2026-12-26: AddTorrentOptions::torrent_file_size_limit (qBittorrent's ".torrent file
+//     size limit"): a .torrent downloaded from a URL larger than that is refused.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -215,6 +223,8 @@ pub struct Session {
     /// qbt-rs: whether the session's rate limits apply to uTP and to local network peers.
     rate_limit_utp: std::sync::atomic::AtomicBool,
     rate_limit_lan: std::sync::atomic::AtomicBool,
+    /// qbt-rs: ".!qB" extension, ".unwanted" folder, preallocation.
+    disk_options: parking_lot::RwLock<crate::storage::DiskOptions>,
 }
 
 /// A 40 character hex string is a v1 info hash. Checking the length alone
@@ -227,8 +237,9 @@ fn is_bare_info_hash(s: &str) -> bool {
 async fn torrent_from_url(
     reqwest_client: &reqwest::Client,
     url: &str,
+    size_limit: Option<u64>,
 ) -> anyhow::Result<ParsedTorrentFile> {
-    let response = reqwest_client
+    let mut response = reqwest_client
         .get(url)
         .send()
         .await
@@ -236,10 +247,31 @@ async fn torrent_from_url(
     if !response.status().is_success() {
         bail!("GET {} returned {}", url, response.status())
     }
-    let b = response
-        .bytes()
-        .await
-        .with_context(|| format!("error reading response body from {url}"))?;
+    // qbt-rs: refuse files over the size limit, by the declared length and while reading.
+    let b = match size_limit {
+        None => response
+            .bytes()
+            .await
+            .with_context(|| format!("error reading response body from {url}"))?,
+        Some(limit) => {
+            let too_big = || anyhow::anyhow!("the torrent file from {url} is over the size limit of {limit} bytes");
+            if response.content_length().is_some_and(|len| len > limit) {
+                return Err(too_big());
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .with_context(|| format!("error reading response body from {url}"))?
+            {
+                if body.len() as u64 + chunk.len() as u64 > limit {
+                    return Err(too_big());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            bytes::Bytes::from(body)
+        }
+    };
     torrent_from_bytes(b).context("error decoding torrent")
 }
 
@@ -490,6 +522,18 @@ pub struct AddTorrentOptions {
     /// `output_folder`, which is used as-is). Can't be combined with `output_folder`.
     #[serde(default)]
     pub save_path: Option<String>,
+
+    /// qbt-rs: when the torrent is already in the session, add this source's trackers and web
+    /// seeds to it (qBittorrent's "Merge trackers to existing torrent"). Never for private
+    /// torrents; `trackers` (the custom ones) are not merged. The response is still
+    /// `AlreadyManaged`.
+    #[serde(default)]
+    pub merge_trackers_on_duplicate: bool,
+
+    /// qbt-rs: the most bytes a .torrent file downloaded from an http(s) URL may have
+    /// (qBittorrent's ".torrent file size limit"). `None` is no limit.
+    #[serde(default)]
+    pub torrent_file_size_limit: Option<u64>,
 }
 
 pub struct ListOnlyResponse {
@@ -691,6 +735,9 @@ pub struct SessionOptions {
 
     /// qbt-rs: libtorrent's anonymous_mode (qBittorrent's "Enable anonymous mode").
     pub anonymous_mode: bool,
+
+    /// qbt-rs: how files are kept on disk (see Session::set_disk_options).
+    pub disk: crate::storage::DiskOptions,
 }
 
 impl Default for SessionOptions {
@@ -722,6 +769,7 @@ impl Default for SessionOptions {
             choke_interval: None,
             disable_pex: false,
             anonymous_mode: false,
+            disk: Default::default(),
         }
     }
 }
@@ -1062,6 +1110,7 @@ impl Session {
                 anonymous_reqwest_client,
                 rate_limit_utp: std::sync::atomic::AtomicBool::new(true),
                 rate_limit_lan: std::sync::atomic::AtomicBool::new(true),
+                disk_options: parking_lot::RwLock::new(opts.disk),
 
                 #[cfg(feature = "disable-upload")]
                 _disable_upload: opts.disable_upload,
@@ -1428,6 +1477,27 @@ impl Session {
         )
     }
 
+    /// qbt-rs: how files are kept on disk.
+    pub fn disk_options(&self) -> crate::storage::DiskOptions {
+        *self.disk_options.read()
+    }
+
+    /// qbt-rs: change how files are kept on disk. Like qBittorrent's
+    /// handleAppendExtensionToggled() / handleUnwantedFolderToggled(), the files of every
+    /// torrent are renamed right away; preallocation applies the next time a torrent starts
+    /// or a file is selected.
+    pub fn set_disk_options(&self, options: crate::storage::DiskOptions) {
+        let old = std::mem::replace(&mut *self.disk_options.write(), options);
+        if (old.append_extension, old.unwanted_folder)
+            != (options.append_extension, options.unwanted_folder)
+        {
+            let torrents: Vec<_> = self.with_torrents(|t| t.map(|(_, t)| t.clone()).collect());
+            for t in torrents {
+                t.sync_file_names(None);
+            }
+        }
+    }
+
     /// qbt-rs: the client name for extension handshakes; empty (left out) in anonymous mode.
     pub(crate) fn peer_client_name(&self) -> String {
         if self.anonymous_mode { String::new() } else { self.client_name_and_version.clone() }
@@ -1572,7 +1642,7 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            torrent_from_url(&self.reqwest_client, &url).await?
+                            torrent_from_url(&self.reqwest_client, &url, opts.torrent_file_size_limit).await?
                         }
                         AddTorrent::Url(url) => {
                             bail!(
@@ -1644,6 +1714,26 @@ impl Session {
             web_seeds,
             name,
         } = add_res;
+
+        // qbt-rs: look for a duplicate first (qBittorrent does), so adding a magnet link of a torrent
+        // we already have doesn't fetch its metadata from peers again.
+        if !opts.list_only
+            && let Some((id, handle)) = self.db.read().torrents.iter().find_map(|(id, t)| {
+                (t.info_hash() == info_hash).then(|| (*id, t.clone()))
+            })
+        {
+            if opts.merge_trackers_on_duplicate {
+                let custom = opts.trackers.clone().unwrap_or_default();
+                let custom: Vec<url::Url> = custom.iter().filter_map(|t| url::Url::parse(t).ok()).collect();
+                self.merge_trackers_into(
+                    &handle,
+                    trackers.iter().filter(|t| !custom.contains(t)).cloned(),
+                    web_seeds.iter().cloned(),
+                    metadata.as_ref().is_some_and(|m| m.info.info().private),
+                );
+            }
+            return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
+        }
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
         // qbt-rs: created before the torrent so the first announces are recorded too.
@@ -2117,6 +2207,29 @@ impl Session {
     /// qbt-rs: replace a torrent's trackers (qBittorrent's "Add trackers", "Edit tracker URL",
     /// "Remove tracker"). Removed trackers stop before their next announce; added ones start
     /// announcing right away when the torrent is running (also when it had no trackers before).
+    /// qbt-rs: qBittorrent's `handleDuplicateTorrent`: add trackers and web seeds of a new source
+    /// to a torrent already in the session, unless either one is private. Returns whether they
+    /// were merged.
+    pub fn merge_trackers_into(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        trackers: impl IntoIterator<Item = url::Url>,
+        web_seeds: impl IntoIterator<Item = url::Url>,
+        new_source_private: bool,
+    ) -> bool {
+        let private = new_source_private || handle.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        if private {
+            return false;
+        }
+        let mut list = handle.shared().trackers.read().clone();
+        list.extend(trackers);
+        self.set_trackers(handle, list);
+        for url in web_seeds {
+            handle.add_web_seed(url);
+        }
+        true
+    }
+
     pub fn set_trackers(self: &Arc<Self>, handle: &ManagedTorrentHandle, urls: impl IntoIterator<Item = url::Url>) {
         let statuses = handle.shared().tracker_statuses.clone();
         let new: HashSet<url::Url> = urls.into_iter().collect();
@@ -2295,11 +2408,17 @@ impl Session {
         let clear_moving = ClearMoving(&handle.moving);
 
         let was_paused = handle.stop_for_move()?;
+        // qbt-rs: each file under every name it can have on disk (".!qB", ".unwanted");
+        // move_files() skips the ones that aren't there.
         let files: Vec<PathBuf> = metadata
             .file_infos
             .iter()
             .filter(|f| !f.attrs.padding)
-            .map(|f| f.relative_filename.clone())
+            .flat_map(|f| {
+                crate::storage::FileNaming::ALL
+                    .iter()
+                    .map(|n| n.apply(&f.relative_filename))
+            })
             .collect();
         let (from, to) = (old_folder.clone(), new_folder.clone());
         let remove_root = subfolder.is_some();
@@ -2560,11 +2679,23 @@ fn move_files(from: &Path, to: &Path, files: &[PathBuf], remove_root: bool) -> a
 
 fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
     let mut all_dirs = HashSet::new();
+    // qbt-rs: the ".unwanted" folders files may be in; removed quietly if there are any.
+    let mut unwanted_dirs = HashSet::new();
     for (id, fi) in infos.iter().enumerate() {
         if fi.attrs.padding {
             continue;
         }
         let mut fname = &*fi.relative_filename;
+        unwanted_dirs.insert(
+            crate::storage::FileNaming {
+                incomplete: false,
+                unwanted: true,
+            }
+            .apply(fname)
+            .parent()
+            .map(Path::to_owned)
+            .unwrap_or_default(),
+        );
         if let Err(e) = files.remove_file(id, fname) {
             warn!(?fi.relative_filename, error=?e, "could not delete file");
         } else {
@@ -2578,6 +2709,12 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
         }
     }
 
+    for dir in &unwanted_dirs {
+        // Not a directory = there was no ".unwanted" folder there.
+        if files.remove_directory_if_empty(dir).is_ok() {
+            debug!("removed {dir:?}")
+        }
+    }
     let all_dirs = {
         let mut v = all_dirs.into_iter().collect::<Vec<_>>();
         v.sort_unstable_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));

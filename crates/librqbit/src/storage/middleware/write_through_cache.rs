@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: forward set_file_naming()
+// and preallocate() to the wrapped storage.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 /*
 A storage middleware that caches pieces in memory, so that subsequent reads (for checksumming) are
 free.
@@ -140,6 +144,18 @@ impl<U: TorrentStorage> TorrentStorage for WriteThroughCacheStorage<U> {
 
     fn on_piece_completed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         self.underlying.on_piece_completed(piece_index)
+    }
+
+    fn set_file_naming(
+        &self,
+        file_id: usize,
+        naming: crate::storage::FileNaming,
+    ) -> anyhow::Result<()> {
+        self.underlying.set_file_naming(file_id, naming)
+    }
+
+    fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        self.underlying.preallocate(file_id, length)
     }
 }
 

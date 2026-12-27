@@ -19,6 +19,9 @@
 //   - 2026-11-26: the tracker list can change while running (ManagedTorrentShared::trackers is
 //     behind a lock; trackers(); see Session::set_trackers).
 //   - 2026-11-27: content_root(); save_path() works with any content layout.
+//   - 2026-12-25: sync_file_names() (".!qB" extension, ".unwanted" folder, preallocating files
+//     that get selected); update_only_files() calls it.
+//   - 2026-12-26: export_torrent_bytes() (qBittorrent's "Export .torrent").
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 pub mod initializing;
@@ -471,6 +474,55 @@ impl ManagedTorrent {
     }
 
     /// qbt-rs: the torrent's trackers, sorted.
+    /// qbt-rs: the .torrent file with the current trackers and web seeds (qBittorrent's
+    /// "Export .torrent", which uses libtorrent's `write_torrent_file`). The info dictionary is
+    /// copied byte for byte, so the info hash stays the same; other keys of the original file
+    /// ("piece layers", "comment", "created by", ...) are kept.
+    pub fn export_torrent_bytes(&self) -> anyhow::Result<bytes::Bytes> {
+        use bencode::BencodeValue;
+        use buffers::ByteBuf;
+        let (torrent_bytes, info_bytes) =
+            self.with_metadata(|m| (m.torrent_bytes.clone(), m.info_bytes.clone()))?;
+        let trackers = self.trackers();
+        let web_seeds: Vec<String> = self.web_seeds().into_iter().map(|w| w.url).collect();
+
+        // Values as already-encoded bencode, keyed by the raw key.
+        let mut entries: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = Default::default();
+        if let Ok(BencodeValue::Dict(dict)) = bencode::dyn_from_bytes::<ByteBuf<'_>>(&torrent_bytes) {
+            for (k, v) in dict {
+                if matches!(k.0, b"info" | b"announce" | b"announce-list" | b"url-list") {
+                    continue;
+                }
+                let mut out = Vec::new();
+                bencode::bencode_serialize_to_writer(&v, &mut out)?;
+                entries.insert(k.0.to_vec(), out);
+            }
+        }
+        fn encode<T: serde::Serialize + ?Sized>(v: &T) -> anyhow::Result<Vec<u8>> {
+            let mut out = Vec::new();
+            bencode::bencode_serialize_to_writer(v, &mut out)?;
+            Ok(out)
+        }
+        entries.insert(b"info".to_vec(), info_bytes.to_vec());
+        if let Some(first) = trackers.first() {
+            entries.insert(b"announce".to_vec(), encode(first.as_str())?);
+            // One tier per tracker: librqbit doesn't keep tiers, and every tracker is announced to.
+            let tiers: Vec<Vec<&str>> = trackers.iter().map(|t| vec![t.as_str()]).collect();
+            entries.insert(b"announce-list".to_vec(), encode(&tiers)?);
+        }
+        if !web_seeds.is_empty() {
+            entries.insert(b"url-list".to_vec(), encode(&web_seeds)?);
+        }
+        let mut out = b"d".to_vec();
+        for (k, v) in entries {
+            out.extend_from_slice(format!("{}:", k.len()).as_bytes());
+            out.extend_from_slice(&k);
+            out.extend_from_slice(&v);
+        }
+        out.push(b'e');
+        Ok(out.into())
+    }
+
     pub fn trackers(&self) -> Vec<url::Url> {
         let mut v: Vec<url::Url> = self.shared.trackers.read().iter().cloned().collect();
         v.sort();
@@ -988,8 +1040,91 @@ impl ManagedTorrent {
             }
         };
 
+        let newly_selected: HashSet<usize> = match &g.only_files {
+            Some(old) => only_files
+                .iter()
+                .copied()
+                .filter(|f| !old.contains(f))
+                .collect(),
+            None => HashSet::new(),
+        };
         g.only_files = Some(only_files.iter().copied().collect());
+        drop(g);
+        self.sync_file_names(Some(&newly_selected));
         Ok(())
+    }
+
+    /// qbt-rs: name the files on disk as the session's DiskOptions say (".!qB" extension,
+    /// ".unwanted" folder), and preallocate the `newly_selected` files if it says so. Only
+    /// torrents that have their files open (paused or live) are touched; an initializing one
+    /// does this itself when its check is done.
+    pub(crate) fn sync_file_names(&self, newly_selected: Option<&HashSet<usize>>) {
+        let Some(session) = self.shared.session.upgrade() else {
+            return;
+        };
+        let options = session.disk_options();
+        let metadata = self.metadata.load();
+        let Some(metadata) = metadata.as_ref() else {
+            return;
+        };
+        let g = self.locked.read();
+        let (files, live_lock, paused_chunks);
+        let chunks = match &g.state {
+            ManagedTorrentState::Paused(p) => {
+                files = &p.files;
+                paused_chunks = &p.chunk_tracker;
+                paused_chunks
+            }
+            ManagedTorrentState::Live(l) => {
+                files = &l.files;
+                live_lock = l.lock_read("sync_file_names");
+                match live_lock.get_chunks() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                }
+            }
+            _ => return,
+        };
+        sync_file_names(&**files, &metadata.file_infos, chunks, options);
+        if options.preallocate
+            && let Some(newly_selected) = newly_selected
+        {
+            for &idx in newly_selected {
+                let Some(fi) = metadata.file_infos.get(idx) else {
+                    continue;
+                };
+                if fi.attrs.padding {
+                    continue;
+                }
+                if let Err(e) = files.preallocate(idx, fi.len) {
+                    warn!(id = self.shared.id, file = ?fi.relative_filename, "error preallocating: {e:#}");
+                }
+            }
+        }
+    }
+}
+
+/// qbt-rs: rename every file of a torrent on disk to what `options` says it should be called
+/// now (see DiskOptions::naming). Errors are logged; the file keeps its name and is still used.
+pub(crate) fn sync_file_names(
+    files: &dyn crate::storage::TorrentStorage,
+    file_infos: &crate::FileInfos,
+    chunks: &crate::chunk_tracker::ChunkTracker,
+    options: crate::storage::DiskOptions,
+) {
+    let have = chunks.per_file_have_bytes();
+    for (idx, fi) in file_infos.iter().enumerate() {
+        if fi.attrs.padding {
+            continue;
+        }
+        let naming = options.naming(
+            fi.len,
+            have.get(idx).copied().unwrap_or_default(),
+            chunks.is_file_selected(idx),
+        );
+        if let Err(e) = files.set_file_naming(idx, naming) {
+            warn!(file = ?fi.relative_filename, ?naming, "error renaming file: {e:#}");
+        }
     }
 }
 

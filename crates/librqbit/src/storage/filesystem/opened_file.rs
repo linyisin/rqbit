@@ -1,3 +1,8 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: OpenedFile::path() and
+// rename_to() (files are renamed on disk for the ".!qB" extension and the ".unwanted" folder);
+// skip_marking_sparse() on Windows for preallocated files.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{
     fs::File,
     io::IoSlice,
@@ -132,7 +137,6 @@ fn pwrite_all_unvectored(
 
 #[derive(Default, Debug)]
 struct OpenedFileLocked {
-    #[allow(unused)]
     path: PathBuf,
     fd: Option<File>,
     #[cfg(windows)]
@@ -174,6 +178,43 @@ impl OpenedFile {
         Self {
             file: RwLock::new(Default::default()),
         }
+    }
+
+    /// qbt-rs: where the file is on disk; None for a dummy (padding file, or one whose file
+    /// was handed over with take_clone()).
+    pub fn path(&self) -> Option<PathBuf> {
+        let g = self.file.read();
+        g.fd.as_ref().map(|_| g.path.clone())
+    }
+
+    /// qbt-rs: move the file to `target` (creating its folder) and keep using it there.
+    /// Returns where it was, or None if it already is there or is a dummy. Refuses to
+    /// overwrite a file that is already at `target`.
+    ///
+    /// The file stays open: renaming an open file works on Unix, and on Windows because
+    /// std opens files with FILE_SHARE_DELETE. Reads and writes wait for the rename.
+    pub fn rename_to(&self, target: PathBuf) -> anyhow::Result<Option<PathBuf>> {
+        let mut g = self.file.write();
+        if g.fd.is_none() || g.path == target {
+            return Ok(None);
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            anyhow::bail!("{target:?} already exists");
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("error creating {parent:?}"))?;
+        }
+        std::fs::rename(&g.path, &target)
+            .with_context(|| format!("error renaming {:?} to {target:?}", g.path))?;
+        Ok(Some(std::mem::replace(&mut g.path, target)))
+    }
+
+    /// qbt-rs: never mark this file sparse (it's preallocated; libtorrent opens such files
+    /// without the sparse flag too).
+    #[cfg(windows)]
+    pub fn skip_marking_sparse(&self) {
+        self.file.write().tried_marking_sparse = true;
     }
 
     pub fn take_clone(&self) -> anyhow::Result<Self> {

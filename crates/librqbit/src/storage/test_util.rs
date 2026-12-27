@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: Probe also records
+// set_file_naming() and preallocate(), and assert_forwards_defaults() checks them.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 // A storage that records what reached it, to check the wrappers around one against.
 //
 // A middleware is transparent: anything it has no opinion about has to reach what it
@@ -13,7 +17,10 @@ use librqbit_core::{
 };
 use parking_lot::Mutex;
 
-use crate::{ManagedTorrentShared, TorrentMetadata, storage::TorrentStorage};
+use crate::{
+    ManagedTorrentShared, TorrentMetadata,
+    storage::{FileNaming, TorrentStorage},
+};
 
 pub(crate) const PIECE_LEN: u32 = CHUNK_SIZE * 2;
 pub(crate) const NUM_PIECES: u32 = 2;
@@ -30,6 +37,10 @@ pub(crate) fn piece(id: u32) -> ValidPieceIndex {
 pub(crate) struct Probe {
     /// The pieces on_piece_completed() was called for, in order.
     pub completed: Mutex<Vec<u32>>,
+    /// qbt-rs: what set_file_naming() was called with, in order.
+    pub naming: Mutex<Vec<(usize, FileNaming)>>,
+    /// qbt-rs: what preallocate() was called with, in order.
+    pub preallocated: Mutex<Vec<(usize, u64)>>,
 }
 
 impl TorrentStorage for Probe {
@@ -69,6 +80,16 @@ impl TorrentStorage for Probe {
         self.completed.lock().push(piece_index.get());
         Ok(())
     }
+
+    fn set_file_naming(&self, file_id: usize, naming: FileNaming) -> anyhow::Result<()> {
+        self.naming.lock().push((file_id, naming));
+        Ok(())
+    }
+
+    fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        self.preallocated.lock().push((file_id, length));
+        Ok(())
+    }
 }
 
 // Everything a wrapper has to pass through to the storage it wraps and can't decide on
@@ -80,5 +101,21 @@ pub(crate) fn assert_forwards_defaults<S: TorrentStorage>(storage: &S, probe: &P
         vec![1],
         "on_piece_completed() didn't reach the storage: a store that makes a piece \
          visible there never gets told"
+    );
+    let naming = FileNaming {
+        incomplete: true,
+        unwanted: false,
+    };
+    storage.set_file_naming(1, naming).unwrap();
+    assert_eq!(
+        *probe.naming.lock(),
+        vec![(1, naming)],
+        "set_file_naming() didn't reach the storage: files keep their old names on disk"
+    );
+    storage.preallocate(1, 10).unwrap();
+    assert_eq!(
+        *probe.preallocated.lock(),
+        vec![(1, 10)],
+        "preallocate() didn't reach the storage: the disk space is never reserved"
     );
 }

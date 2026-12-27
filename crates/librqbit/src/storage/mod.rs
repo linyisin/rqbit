@@ -1,3 +1,9 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25:
+//   - FileNaming, TorrentStorage::set_file_naming() and TorrentStorage::preallocate():
+//     qBittorrent's ".!qB" extension for incomplete files, ".unwanted" folder for files not
+//     downloaded, and preallocation of disk space.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 //! Storage engine for torrent data.
 //!
 //! This is deliberately sync, not async by design, for several reasons.
@@ -36,7 +42,7 @@ pub(crate) mod test_util;
 use std::{
     any::{Any, TypeId},
     io::IoSlice,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use librqbit_core::lengths::ValidPieceIndex;
@@ -129,6 +135,87 @@ impl<U: StorageFactory + ?Sized> StorageFactory for Box<U> {
     }
 }
 
+/// qbt-rs: session-wide choices about files on disk (qBittorrent's Session settings
+/// AddExtensionToIncompleteFiles, UseUnwantedFolder and Preallocation, all off by default).
+/// See Session::set_disk_options().
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskOptions {
+    /// Incomplete files end with [`INCOMPLETE_FILE_EXTENSION`] until they are complete.
+    pub append_extension: bool,
+    /// Files that aren't being downloaded go into an [`UNWANTED_FOLDER_NAME`] folder.
+    pub unwanted_folder: bool,
+    /// Reserve the disk space of the files being downloaded when a torrent starts (and when
+    /// a file gets selected), instead of letting the files grow as pieces arrive.
+    pub preallocate: bool,
+}
+
+impl DiskOptions {
+    /// How a file should be named: `have` of its `len` bytes are downloaded and checked,
+    /// `selected` = the user wants it downloaded. Follows qBittorrent's
+    /// TorrentImpl::makeActualPath() (an empty file never gets the extension).
+    pub fn naming(&self, len: u64, have: u64, selected: bool) -> FileNaming {
+        FileNaming {
+            incomplete: self.append_extension && len > 0 && have < len,
+            unwanted: self.unwanted_folder && !selected,
+        }
+    }
+}
+
+/// qbt-rs: the extension an incomplete file gets on disk (qBittorrent's `QB_EXT`).
+pub const INCOMPLETE_FILE_EXTENSION: &str = ".!qB";
+/// qbt-rs: the folder that files not being downloaded go into (qBittorrent's
+/// `UNWANTED_FOLDER_NAME`), next to where the file belongs.
+pub const UNWANTED_FOLDER_NAME: &str = ".unwanted";
+
+/// qbt-rs: how a file is named on disk, as opposed to its path in the torrent. Both parts
+/// follow qBittorrent's TorrentImpl::makeActualPath().
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FileNaming {
+    /// Ends with [`INCOMPLETE_FILE_EXTENSION`].
+    pub incomplete: bool,
+    /// Sits in an [`UNWANTED_FOLDER_NAME`] folder in the folder the file belongs in.
+    pub unwanted: bool,
+}
+
+impl FileNaming {
+    /// Every way a file can be named, the plain name first.
+    pub const ALL: [FileNaming; 4] = [
+        FileNaming {
+            incomplete: false,
+            unwanted: false,
+        },
+        FileNaming {
+            incomplete: true,
+            unwanted: false,
+        },
+        FileNaming {
+            incomplete: false,
+            unwanted: true,
+        },
+        FileNaming {
+            incomplete: true,
+            unwanted: true,
+        },
+    ];
+
+    /// The path on disk, relative to the output folder, of the file whose path in the
+    /// torrent is `relative`.
+    pub fn apply(self, relative: &Path) -> PathBuf {
+        let mut path = relative.to_owned();
+        if self.incomplete {
+            let mut name = path.file_name().unwrap_or_default().to_owned();
+            name.push(INCOMPLETE_FILE_EXTENSION);
+            path.set_file_name(name);
+        }
+        if self.unwanted {
+            let name = path.file_name().unwrap_or_default().to_owned();
+            path.set_file_name(UNWANTED_FOLDER_NAME);
+            path.push(name);
+        }
+        path
+    }
+}
+
 pub trait TorrentStorage: Send + Sync {
     // Create/open files etc.
     fn init(
@@ -180,6 +267,19 @@ pub trait TorrentStorage: Send + Sync {
     fn on_piece_completed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// qbt-rs: name the file on disk as `naming` says (renaming it if it is named otherwise
+    /// now). Storages that have no file names ignore it.
+    fn set_file_naming(&self, _file_id: usize, _naming: FileNaming) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// qbt-rs: like ensure_file_length(), but also reserve the disk space for the whole file
+    /// (qBittorrent's "Pre-allocate disk space for all files", libtorrent's
+    /// storage_mode_allocate). Storages that can't reserve space just set the length.
+    fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        self.ensure_file_length(file_id, length)
+    }
 }
 
 impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
@@ -226,6 +326,14 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn on_piece_completed(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
         (**self).on_piece_completed(piece_id)
+    }
+
+    fn set_file_naming(&self, file_id: usize, naming: FileNaming) -> anyhow::Result<()> {
+        (**self).set_file_naming(file_id, naming)
+    }
+
+    fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        (**self).preallocate(file_id, length)
     }
 }
 
@@ -296,6 +404,60 @@ mod tests {
 
     // What a torrent holds is a Box<dyn TorrentStorage>, so a method this impl doesn't
     // forward is one no storage in rqbit ever gets asked.
+    #[test]
+    fn test_disk_options_naming() {
+        use super::{DiskOptions, FileNaming};
+        let plain = FileNaming::default();
+        // Off: always the plain name.
+        assert_eq!(DiskOptions::default().naming(10, 0, false), plain);
+        let on = DiskOptions {
+            append_extension: true,
+            unwanted_folder: true,
+            preallocate: false,
+        };
+        assert_eq!(
+            on.naming(10, 9, true),
+            FileNaming {
+                incomplete: true,
+                unwanted: false
+            }
+        );
+        assert_eq!(on.naming(10, 10, true), plain);
+        // An empty file is complete as soon as it exists.
+        assert_eq!(on.naming(0, 0, true), plain);
+        assert_eq!(
+            on.naming(10, 10, false),
+            FileNaming {
+                incomplete: false,
+                unwanted: true
+            }
+        );
+    }
+
+    #[test]
+    fn test_file_naming() {
+        use super::FileNaming;
+        use std::path::Path;
+        let names: Vec<_> = FileNaming::ALL
+            .iter()
+            .map(|n| n.apply(Path::new("dir/a.iso")))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Path::new("dir/a.iso"),
+                Path::new("dir/a.iso.!qB"),
+                Path::new("dir/.unwanted/a.iso"),
+                Path::new("dir/.unwanted/a.iso.!qB"),
+            ]
+        );
+        // A file at the top of the output folder.
+        assert_eq!(
+            FileNaming::ALL[3].apply(Path::new("a")),
+            Path::new(".unwanted/a.!qB")
+        );
+    }
+
     #[test]
     fn test_the_defaulted_methods_survive_boxing() {
         let boxed: Box<Probe> = Box::default();

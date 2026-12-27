@@ -40,6 +40,8 @@
 //     that connect while we super seed see no pieces, then two at a time (rarest first); "not
 //     interested" is now recorded; "have" is sent to peers that have the piece too (libtorrent's
 //     send_redundant_have); a peer's requester wakes up when the peer announces a piece.
+//   - 2026-12-25: a file that completes is renamed as DiskOptions says (drops the ".!qB"
+//     extension).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -1318,7 +1320,22 @@ impl TorrentStateLive {
             .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
             .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
         {
-            let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            let remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            // qbt-rs: a file that just completed loses its ".!qB" extension (qBittorrent's
+            // TorrentImpl::handleFileCompleted()).
+            if remaining == 0
+                && !file_info.attrs.padding
+                && let Some(session) = self.shared.session.upgrade()
+            {
+                let naming = session.disk_options().naming(
+                    file_info.len,
+                    file_info.len,
+                    pieces.chunks().is_file_selected(idx),
+                );
+                if let Err(e) = self.files.set_file_naming(idx, naming) {
+                    warn!(file = ?file_info.relative_filename, "error renaming completed file: {e:#}");
+                }
+            }
         }
 
         self.streams
