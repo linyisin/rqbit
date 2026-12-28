@@ -19,6 +19,9 @@ use crate::{
 };
 
 const PIECE: u32 = 64 * 1024;
+// 150 KiB: the middle file covers 150..300 KiB, pieces 2..=4, and shares the first with the
+// file before it and the last with the file after it.
+const FILE_LEN: usize = 150 * 1024;
 
 fn listen() -> ListenerOptions {
     ListenerOptions {
@@ -83,13 +86,16 @@ async fn test_unselected_files_are_not_downloaded() -> anyhow::Result<()> {
 async fn unselected_files_are_not_downloaded() -> anyhow::Result<()> {
     setup_test_logging();
     // Sizes that don't line up with pieces, so pieces are shared across file boundaries.
+    // All the same size: the order of the files in the torrent is the order the directory is
+    // read in, which depends on the filesystem, so a file's role is taken from its position
+    // (a = first, b = middle, c = last) and the layout is the same whatever the order.
     let seed_dir = tempfile::TempDir::with_prefix("rqbit_only_seed").unwrap();
     let root = seed_dir.path().join("t");
     std::fs::create_dir_all(&root).unwrap();
     for (name, len) in [
-        ("a.bin", 100 * 1024),
-        ("b.bin", 300 * 1024),
-        ("c.bin", 100 * 1024),
+        ("a.bin", FILE_LEN),
+        ("b.bin", FILE_LEN),
+        ("c.bin", FILE_LEN),
     ] {
         create_new_file_with_random_content(&root.join(name), len);
     }
@@ -122,16 +128,28 @@ async fn unselected_files_are_not_downloaded() -> anyhow::Result<()> {
     let names: Vec<String> = seeding.with_metadata(|m| {
         m.file_infos
             .iter()
-            .map(|f| f.relative_filename.to_string_lossy().into_owned())
+            .map(|f| {
+                f.relative_filename
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect()
     })?;
-    let index = |name: &str| names.iter().position(|n| n.ends_with(name)).unwrap();
-    let (a, b, c) = (index("a.bin"), index("b.bin"), index("c.bin"));
+    let (a, b, c) = (0, 1, 2);
+    let (a_name, b_name, c_name) = (names[a].as_str(), names[b].as_str(), names[c].as_str());
+    // What files_under() should list: these names (and the part file), sorted.
+    let listed = |extra: &[&str]| {
+        let mut v: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+        v.sort();
+        v
+    };
 
     let dl_dir = tempfile::TempDir::with_prefix("rqbit_only_dl").unwrap();
     let client = Session::new_with_opts(dl_dir.path().to_owned(), session_opts()).await?;
     // Only b.bin, the one in the middle: both of its ends share a piece with an unselected
-    // file (the files are stored in the order c, b, a).
+    // file.
     let add = || AddTorrentOptions {
         only_files: Some(vec![b]),
         overwrite: true,
@@ -148,31 +166,28 @@ async fn unselected_files_are_not_downloaded() -> anyhow::Result<()> {
 
     // 1. Only b.bin is on disk, whole; what the shared pieces hold of the others is in the
     //    part file.
-    wait_same(&out, &root, "b.bin").await?;
-    assert_eq!(files_under(&out), vec![part.clone(), "b.bin".to_owned()]);
+    wait_same(&out, &root, b_name).await?;
+    assert_eq!(files_under(&out), listed(&[&part, b_name]));
 
     // 2. Selecting a.bin: what the part file had of it is copied over, the rest downloaded.
     client
         .update_only_files(&handle, &HashSet::from([a, b]))
         .await?;
-    wait_same(&out, &root, "a.bin").await?;
+    wait_same(&out, &root, a_name).await?;
     assert_eq!(
         files_under(&out),
-        vec![part.clone(), "a.bin".to_owned(), "b.bin".to_owned()],
-        "c.bin still isn't wanted"
+        listed(&[&part, a_name, b_name]),
+        "{c_name} still isn't wanted"
     );
 
     // 3. Everything selected: the part file isn't needed any more.
     client
         .update_only_files(&handle, &HashSet::from([a, b, c]))
         .await?;
-    wait_same(&out, &root, "c.bin").await?;
-    wait_same(&out, &root, "a.bin").await?;
-    wait_same(&out, &root, "b.bin").await?;
-    assert_eq!(
-        files_under(&out),
-        vec!["a.bin".to_owned(), "b.bin".to_owned(), "c.bin".to_owned()]
-    );
+    wait_same(&out, &root, c_name).await?;
+    wait_same(&out, &root, a_name).await?;
+    wait_same(&out, &root, b_name).await?;
+    assert_eq!(files_under(&out), listed(&[a_name, b_name, c_name]));
 
     // 4. After a restart the boundary pieces are read back from the part file: b.bin is
     //    complete without any peer. Then removing the torrent and keeping its files removes
@@ -193,14 +208,14 @@ async fn unselected_files_are_not_downloaded() -> anyhow::Result<()> {
         .context("handle")?;
     timeout(Duration::from_secs(30), handle.wait_until_completed()).await??;
     let other = handle.output_folder();
-    wait_same(&other, &root, "b.bin").await?;
+    wait_same(&other, &root, b_name).await?;
     let id = handle.id();
     client2.stop().await;
     drop(handle);
     drop(client2);
 
-    // With fastresume, then with a full check (where c.bin's first piece, which isn't in
-    // the part file, must not stop the check from finding the shared piece after it).
+    // With fastresume, then with a full check (where the first file's pieces 0 and 1, which
+    // aren't in the part file, must not stop the check from finding the shared piece 2).
     let mut client2 = None;
     for fastresume in [true, false] {
         if let Some(c) = client2.take() {
@@ -234,15 +249,15 @@ async fn unselected_files_are_not_downloaded() -> anyhow::Result<()> {
         .with_context(|| format!("fastresume={fastresume}"))?;
         assert_eq!(
             handle.stats().progress_bytes,
-            384 * 1024,
-            "b.bin's 6 pieces (fastresume={fastresume})"
+            3 * u64::from(PIECE),
+            "{b_name}'s 3 pieces (fastresume={fastresume})"
         );
-        assert_eq!(files_under(&other), vec![part.clone(), "b.bin".to_owned()]);
+        assert_eq!(files_under(&other), listed(&[&part, b_name]));
         client2 = Some(c);
     }
     let client2 = client2.context("session")?;
     client2.delete(TorrentIdOrHash::Id(id), false).await?;
-    assert_eq!(files_under(&other), vec!["b.bin".to_owned()]);
+    assert_eq!(files_under(&other), listed(&[b_name]));
     client2.stop().await;
 
     client.stop().await;
