@@ -464,7 +464,8 @@ impl TorrentStorage for FilesystemStorage {
 /// On Windows not marking the file sparse is all it takes (SetEndOfFile allocates); other
 /// systems only get the length.
 ///
-/// libtorrent: Copyright (c) 2004-2005, 2007-2022, Arvid Norberg, and others; BSD-3-Clause.
+/// libtorrent: Copyright (c) 2004-2005, 2007-2022, Arvid Norberg, and others; BSD-3-Clause, full
+/// text in LICENSE-libtorrent at the repository root.
 fn reserve_space(file: &std::fs::File, len: u64) -> anyhow::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {

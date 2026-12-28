@@ -1,3 +1,6 @@
+// Added by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-28: HAVE messages are sent to
+// every connected peer. Licensed under Apache-2.0 like the rest of rqbit.
+
 use std::{
     collections::HashSet,
     time::{Duration, Instant},

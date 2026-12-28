@@ -19,6 +19,16 @@
 // appended, and every path component is percent-encoded. BEP 47 padding files are not
 // requested, they are all zeros.
 //
+// libtorrent's copyright notice for web_peer_connection.cpp (BSD-3-Clause, full text in
+// LICENSE-libtorrent at the repository root):
+//   Copyright (c) 2021, Dmtry Soloviev
+//   Copyright (c) 2006-2022, Arvid Norberg
+//   Copyright (c) 2016-2017, 2020-2021, Alden Torres
+//   Copyright (c) 2016-2017, Andrei Kurushin
+//   Copyright (c) 2016, Falcosc
+//   Copyright (c) 2016, Steven Siloti
+//   Copyright (c) 2017, Pavel Pimenov
+//
 // This module holds the parts that don't depend on a running torrent (parsing, URL building,
 // mapping pieces to file ranges, status reporting). The download loop lives in
 // `torrent_state::live::web_seed`.

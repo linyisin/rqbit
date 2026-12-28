@@ -3,4 +3,6 @@ These .torrent files are copied unchanged from libtorrent's test suite
 BitTorrent v2 (BEP 52) parser against an independent implementation.
 
 libtorrent is Copyright (c) Arvid Norberg and contributors, and is distributed under the BSD
-license (https://github.com/arvidn/libtorrent/blob/master/LICENSE).
+license; the full text is in `LICENSE` next to this file.
+
+Added by qbt-rs (https://github.com/linyisin/qbt-rs).
