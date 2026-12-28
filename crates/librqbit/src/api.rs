@@ -3,6 +3,8 @@
 //     Session::move_storage).
 //   - 2026-12-28: Api::for_tests, so the tests compile whether or not `tracing-subscriber-utils`
 //     is on.
+//   - 2026-12-29: FromStr for TorrentIdOrHash next to the TryFrom<&str> impl (clippy 1.101
+//     `try_from_instead_of_from_str`); TryFrom stays so the API does not change.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{collections::HashSet, marker::PhantomData, net::SocketAddr, str::FromStr, sync::Arc};
@@ -154,6 +156,14 @@ impl From<TorrentId> for TorrentIdOrHash {
 impl From<Id20> for TorrentIdOrHash {
     fn from(value: Id20) -> Self {
         TorrentIdOrHash::Hash(value)
+    }
+}
+
+impl FromStr for TorrentIdOrHash {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
