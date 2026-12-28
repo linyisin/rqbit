@@ -3,9 +3,12 @@
 // preallocated if it says so.
 // 2026-12-29: before anything is read, the storage is told which files are wanted (files that
 // aren't are never created; see TorrentStorage::set_file_wanted()).
+// 2026-12-29: a piece that doesn't match its hash invalidates the fastresume data (only an
+// unreadable one did); the peers of a torrent started while it is checked are kept for later.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,7 +28,7 @@ use crate::{
     bitv_factory::BitVFactory,
     chunk_tracker::{ChunkTracker, compute_selected_pieces},
     file_ops::FileOps,
-    type_aliases::{BF, FileStorage},
+    type_aliases::{BF, FileStorage, PeerStream},
 };
 
 const MAX_FASTRESUME_CHECKS: usize = 64;
@@ -41,6 +44,8 @@ pub struct TorrentStateInitializing {
     pause_requested: AtomicBool,
     check_running: AtomicBool,
     previously_errored: bool,
+    /// qbt-rs: where the torrent gets its peers from once the check is done.
+    peer_rx: parking_lot::Mutex<Option<PeerStream>>,
 }
 
 impl TorrentStateInitializing {
@@ -60,6 +65,7 @@ impl TorrentStateInitializing {
             pause_requested: AtomicBool::new(false),
             check_running: AtomicBool::new(false),
             previously_errored,
+            peer_rx: Default::default(),
         }
     }
 
@@ -78,6 +84,14 @@ impl TorrentStateInitializing {
 
     pub(crate) fn is_pause_requested(&self) -> bool {
         self.pause_requested.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_peer_rx(&self, peer_rx: PeerStream) {
+        *self.peer_rx.lock() = Some(peer_rx);
+    }
+
+    pub(crate) fn take_peer_rx(&self) -> Option<PeerStream> {
+        self.peer_rx.lock().take()
     }
 
     pub(crate) fn try_start_check(&self) -> bool {
@@ -161,7 +175,7 @@ impl TorrentStateInitializing {
                     })
                     .enumerate()
                 {
-                    if fo.check_piece(piece_id).is_err() {
+                    if !matches!(fo.check_piece(piece_id), Ok(true)) {
                         return true;
                     }
 
@@ -195,17 +209,17 @@ impl TorrentStateInitializing {
 
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
         let id: TorrentIdOrHash = self.shared.info_hash.into();
+        let selected_files: Option<HashSet<usize>> = self
+            .only_files
+            .as_ref()
+            .map(|o| o.iter().copied().collect());
+        let is_selected = |idx: usize| selected_files.as_ref().is_none_or(|s| s.contains(&idx));
         // qbt-rs: before anything is read: where the data of files nobody wants is.
         for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
             if fi.attrs.padding {
                 continue;
             }
-            let wanted = self
-                .only_files
-                .as_ref()
-                .map(|o| o.contains(&idx))
-                .unwrap_or(true);
-            if let Err(e) = self.files.set_file_wanted(idx, wanted) {
+            if let Err(e) = self.files.set_file_wanted(idx, is_selected(idx)) {
                 warn!(id=?self.shared.id, file=?fi.relative_filename, "error setting file wanted: {e:#}");
             }
         }
@@ -251,16 +265,11 @@ impl TorrentStateInitializing {
 
         let selected_pieces = compute_selected_pieces(
             self.metadata.lengths(),
-            |idx| {
-                self.only_files
-                    .as_ref()
-                    .map(|o| o.contains(&idx))
-                    .unwrap_or(true)
-            },
+            is_selected,
             &self.metadata.file_infos,
         );
 
-        let chunk_tracker = ChunkTracker::new(
+        let mut chunk_tracker = ChunkTracker::new(
             have_pieces.into_dyn(),
             selected_pieces,
             *self.metadata.lengths(),
@@ -269,12 +278,7 @@ impl TorrentStateInitializing {
         .context("error creating chunk tracker")?;
         // qbt-rs: which files are selected, and the names they should have on disk now that
         // it's known which of them are complete.
-        let mut chunk_tracker = chunk_tracker;
-        chunk_tracker.set_selected_files(
-            self.only_files
-                .as_ref()
-                .map(|o| o.iter().copied().collect()),
-        );
+        chunk_tracker.set_selected_files(selected_files);
         let disk_options = self
             .shared
             .session

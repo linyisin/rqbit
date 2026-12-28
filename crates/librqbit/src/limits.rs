@@ -1,6 +1,8 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-22:
 //   - Limit::acquire() takes amounts bigger than the limiter's burst (one second's worth) in
 //     several steps, so limits below the 16 KiB chunk size no longer fail every request.
+//   - 2026-12-29: the limiter and its rate change together. Raising a limit at the wrong moment
+//     made acquire() fail, which ended the torrent's upload task for good.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use arc_swap::ArcSwapOption;
@@ -17,53 +19,49 @@ pub struct LimitsConfig {
     pub download_bps: Option<NonZeroU32>,
 }
 
-struct Limit {
-    limiter: ArcSwapOption<RateLimiter>,
-    current_bps: std::sync::atomic::AtomicU32,
+/// qbt-rs: a limiter and the rate it was made for, replaced together: governor refuses to wait
+/// for more than one second's worth, so acquire() must know the rate of the limiter it uses.
+struct RateLimit {
+    limiter: RateLimiter,
+    bps: NonZeroU32,
 }
 
-impl Limit {
-    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
-        let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
-    }
+struct Limit(ArcSwapOption<RateLimit>);
 
+impl Limit {
     fn new(bps: Option<NonZeroU32>) -> Self {
-        use std::sync::atomic::AtomicU32;
-        Self {
-            limiter: ArcSwapOption::new(Self::new_inner(bps)),
-            current_bps: AtomicU32::new(bps.map(|v| v.get()).unwrap_or(0)),
-        }
+        let limit = Self(ArcSwapOption::empty());
+        limit.set(bps);
+        limit
     }
 
     async fn acquire(&self, size: NonZeroU32) -> crate::Result<()> {
-        let lim = self.limiter.load().clone();
-        if let Some(rl) = lim.as_ref() {
-            // qbt-rs: governor refuses a request bigger than the burst size (= bps) outright.
-            let burst =
-                NonZeroU32::new(self.current_bps.load(std::sync::atomic::Ordering::Relaxed))
-                    .unwrap_or(size);
-            let mut left = size.get();
-            while left > 0 {
-                let step = left.min(burst.get());
-                rl.until_n_ready(NonZeroU32::new(step).unwrap()).await?;
-                left -= step;
-            }
+        let Some(rl) = self.0.load_full() else {
+            return Ok(());
+        };
+        let mut left = size.get();
+        while let Some(step) = NonZeroU32::new(left.min(rl.bps.get())) {
+            rl.limiter.until_n_ready(step).await?;
+            left -= step.get();
         }
         Ok(())
     }
 
     fn set(&self, limit: Option<NonZeroU32>) {
-        use std::sync::atomic::Ordering;
-        let new = Self::new_inner(limit);
-        self.limiter.swap(new);
-        self.current_bps
-            .store(limit.map(|v| v.get()).unwrap_or(0), Ordering::Relaxed);
+        // The same limit again must not hand out a fresh burst.
+        if limit == self.get() {
+            return;
+        }
+        self.0.store(limit.map(|bps| {
+            Arc::new(RateLimit {
+                limiter: RateLimiter::direct(Quota::per_second(bps)),
+                bps,
+            })
+        }));
     }
 
     fn get(&self) -> Option<NonZeroU32> {
-        use std::sync::atomic::Ordering;
-        NonZeroU32::new(self.current_bps.load(Ordering::Relaxed))
+        self.0.load().as_ref().map(|l| l.bps)
     }
 }
 

@@ -5,6 +5,7 @@
 // super seeding (BEP 16) state (superseed, became_uninterested).
 //   - 2026-12-28: forget_all_inflight_requests() (choked by a peer without the Fast extension);
 //     set_state() records when the peer became Dead (upstream #363).
+//   - 2026-12-29: queued_uploads: the blocks the peer waits for ("cancel", bounded queue).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 pub mod stats;
@@ -318,6 +319,10 @@ pub(crate) struct LivePeerState {
     pub round_fetched: u64,
     pub round_uploaded: u64,
 
+    /// qbt-rs: blocks the peer asked for that aren't being sent yet. The queues they pass
+    /// through (rate limiter, writer) skip a block that isn't in here anymore.
+    pub queued_uploads: HashSet<ChunkInfo>,
+
     /// qbt-rs: both sides support the Fast extension (BEP 6).
     pub supports_fast: bool,
     pub sent_allowed_fast: bool,
@@ -365,9 +370,23 @@ impl LivePeerState {
             last_optimistic: None,
             round_fetched: 0,
             round_uploaded: 0,
+            queued_uploads: HashSet::new(),
             supports_fast: false,
             sent_allowed_fast: false,
             ext: Box::default(),
+        }
+    }
+
+    /// qbt-rs: a queued block won't be sent; with the Fast extension the peer is told so.
+    pub fn drop_queued_upload(&mut self, chunk: &ChunkInfo) {
+        if self.queued_uploads.remove(chunk) && self.supports_fast {
+            let _ = self
+                .tx
+                .send(WriterRequest::Message(Message::RejectRequest(Request {
+                    index: chunk.piece_index.get(),
+                    begin: chunk.offset,
+                    length: chunk.size,
+                })));
         }
     }
 

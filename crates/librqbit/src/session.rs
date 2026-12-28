@@ -51,6 +51,9 @@
 //     to the torrent already in the session (qBittorrent's "Merge trackers to existing torrent").
 //   - 2026-12-26: AddTorrentOptions::torrent_file_size_limit (qBittorrent's ".torrent file
 //     size limit"): a .torrent downloaded from a URL larger than that is refused.
+//   - 2026-12-29: review: a failed incoming handshake no longer stalls the others; a torrent that
+//     can't be restored doesn't keep the session from starting; a private torrent always uses
+//     the same (first) tracker; a failed copy to another disk leaves no partial file behind.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -1244,10 +1247,32 @@ impl Session {
                         st = ps.next(), if !added_all => {
                             match st {
                                 Some(st) => {
-                                    let (id, st) = st?;
-                                    let span = add_torrent_span(st.info_hash());
-                                    let (add_torrent, mut opts) = st.into_add_torrent()?;
-                                    opts.preferred_id = Some(id);
+                                    // qbt-rs: one broken entry is skipped, not fatal.
+                                    let restored = st.and_then(|(id, st)| {
+                                        let span = add_torrent_span(st.info_hash());
+                                        let (add, mut opts) = st.into_add_torrent()?;
+                                        opts.preferred_id = Some(id);
+                                        Ok((span, add, opts))
+                                    });
+                                    let (span, add_torrent, opts) = match restored {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            error!("error restoring a torrent: {e:#}");
+                                            continue;
+                                        }
+                                    };
+                                    if matches!(add_torrent, AddTorrent::Url(_)) {
+                                        // qbt-rs: its .torrent file is gone. Getting the metadata
+                                        // from peers can take forever, so don't wait for it.
+                                        let weak = Arc::downgrade(&session);
+                                        session.spawn(span, "restore_from_magnet", async move {
+                                            if let Some(session) = weak.upgrade() {
+                                                session.add_torrent(add_torrent, Some(opts)).await?;
+                                            }
+                                            Ok(())
+                                        });
+                                        continue;
+                                    }
                                     let fut = session.add_torrent(add_torrent, Some(opts));
                                     let fut = fut.instrument(span);
                                     futs.push(fut);
@@ -1395,10 +1420,15 @@ impl Session {
         let mut futs = FuturesUnordered::new();
         let session = Arc::downgrade(&self);
         drop(self);
+        let mut accept_after = tokio::time::Instant::now();
 
         loop {
+            let accept = async {
+                tokio::time::sleep_until(accept_after).await;
+                l.accept().await
+            };
             tokio::select! {
-                r = l.accept(), if futs.len() < max_pending_incoming_handshake_checks => {
+                r = accept, if futs.len() < max_pending_incoming_handshake_checks => {
                     match r {
                         Ok((addr, (read, write))) => {
                             trace!("accepted connection from {addr}");
@@ -1416,13 +1446,16 @@ impl Session {
                         Err(e) => {
                             warn!("error accepting: {e:#}");
                             // Whatever is the reason, ensure we are not stuck trying to
-                            // accept indefinitely.
-                            tokio::time::sleep(Duration::from_secs(10)).await;
-                            continue
+                            // accept indefinitely. Handshakes in progress go on meanwhile.
+                            accept_after = tokio::time::Instant::now() + Duration::from_secs(10);
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
+                // qbt-rs: errors have to match too: select! drops a branch whose pattern doesn't
+                // match and waits for the others, so one failed handshake kept all the others
+                // waiting until somebody new connected.
+                Some(r) = futs.next(), if !futs.is_empty() => {
+                    let Ok((live, checked)) = r else { continue };
                     let (addr, kind) = (checked.addr, checked.kind);
                     if let Err(e) = live.add_incoming_peer(checked) {
                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
@@ -2142,7 +2175,8 @@ impl Session {
             (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),
             (Ok(storage), true) => {
                 debug!("will delete files");
-                remove_files_and_dirs(&metadata.file_infos, &storage);
+                self.spawner
+                    .block_in_place(|| remove_files_and_dirs(&metadata.file_infos, &storage));
                 if removed.output_folder() != self.output_folder
                     && let Err(e) = storage.remove_directory_if_empty(Path::new(""))
                 {
@@ -2164,9 +2198,26 @@ impl Session {
         announce: bool,
     ) -> Option<PeerStream> {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        let mut trackers = t.trackers();
+        if is_private && trackers.len() > 1 {
+            // qbt-rs: only the first one is used, so it has to be the .torrent file's first one
+            // (they are kept in a set, whose order is different every time).
+            let announce: Vec<url::Url> = t
+                .with_metadata(|m| torrent_from_bytes(m.torrent_bytes.clone()))
+                .and_then(|r| r)
+                .map(|torrent| {
+                    torrent
+                        .meta
+                        .iter_announce()
+                        .filter_map(|a| std::str::from_utf8(a.as_ref()).ok()?.parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            trackers.sort_by_key(|t| announce.iter().position(|a| a == t).unwrap_or(usize::MAX));
+        }
         self.make_peer_rx(
             t.info_hash(),
-            t.shared().trackers.read().iter().cloned().collect(),
+            trackers,
             announce,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
@@ -2309,13 +2360,6 @@ impl Session {
         Ok(())
     }
 
-    /// qbt-rs: qBittorrent's "Force reannounce": every tracker announces now, ignoring its
-    /// (min) interval (libtorrent `force_reannounce(0, -1, ignore_min_interval)`), and, for
-    /// public torrents, one more DHT lookup (`force_dht_announce`) whose peers are added for a
-    /// minute. Only does anything while the torrent is running.
-    /// qbt-rs: replace a torrent's trackers (qBittorrent's "Add trackers", "Edit tracker URL",
-    /// "Remove tracker"). Removed trackers stop before their next announce; added ones start
-    /// announcing right away when the torrent is running (also when it had no trackers before).
     /// qbt-rs: qBittorrent's `handleDuplicateTorrent`: add trackers and web seeds of a new source
     /// to a torrent already in the session, unless either one is private. Returns whether they
     /// were merged.
@@ -2342,6 +2386,9 @@ impl Session {
         true
     }
 
+    /// qbt-rs: replace a torrent's trackers (qBittorrent's "Add trackers", "Edit tracker URL",
+    /// "Remove tracker"). Removed trackers stop before their next announce; added ones start
+    /// announcing right away when the torrent is running (also when it had no trackers before).
     pub fn set_trackers(
         self: &Arc<Self>,
         handle: &ManagedTorrentHandle,
@@ -2495,6 +2542,10 @@ impl Session {
         }
     }
 
+    /// qbt-rs: qBittorrent's "Force reannounce": every tracker announces now, ignoring its
+    /// (min) interval (libtorrent `force_reannounce(0, -1, ignore_min_interval)`), and, for
+    /// public torrents, one more DHT lookup (`force_dht_announce`) whose peers are added for a
+    /// minute. Only does anything while the torrent is running.
     pub fn reannounce(self: &Arc<Self>, handle: &ManagedTorrentHandle) {
         let Some(live) = handle.live() else {
             return;
@@ -2792,7 +2843,11 @@ fn move_files(from: &Path, to: &Path, files: &[PathBuf], remove_root: bool) -> a
         match std::fs::rename(src, dst) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                std::fs::copy(src, dst)?;
+                if let Err(e) = std::fs::copy(src, dst) {
+                    // E.g. the disk is full. dst didn't exist before (checked above).
+                    let _ = std::fs::remove_file(dst);
+                    return Err(e);
+                }
                 std::fs::remove_file(src)
             }
             Err(e) => Err(e),

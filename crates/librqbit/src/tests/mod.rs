@@ -28,6 +28,7 @@ mod e2e_padded_files;
 mod e2e_pex;
 mod e2e_piece_picking;
 mod e2e_recheck;
+mod e2e_regressions;
 mod e2e_stream;
 mod e2e_super_seeding;
 mod e2e_tracker_status;

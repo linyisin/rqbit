@@ -6,6 +6,7 @@
 //   - 2026-11-22: release_piece_owned_by() (a peer rejected a request, Fast extension).
 //   - 2026-12-28: pieces whose hash is being checked are kept in `hashing`, and into_chunks()
 //     requeues them too, so pausing during a hash check doesn't lose the piece (upstream #773).
+//   - 2026-12-29: a piece whose hash is being checked is not handed out again.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 //! Coordinates piece download state by wrapping ChunkTracker with inflight piece tracking.
@@ -152,7 +153,7 @@ impl PieceTracker {
         // First check priority pieces that aren't already downloaded or in-flight
         for piece in &mut req.priority_pieces {
             if !self.chunks.is_piece_have(piece)
-                && !self.inflight.contains_key(&piece)
+                && self.is_available(piece)
                 && (req.peer_has_piece)(piece)
             {
                 return self.reserve_piece(piece, req.peer);
@@ -164,9 +165,9 @@ impl PieceTracker {
             let candidates = self
                 .chunks
                 .iter_queued_piece_ids()
-                .filter(|p| !self.inflight.contains_key(p))
                 .filter(|p| (req.peer_has_piece)(*p));
-            if let Some(piece) = crate::piece_picker::pick(candidates, picking) {
+            let picked = crate::piece_picker::pick(candidates, picking, |p| self.is_available(p));
+            if let Some(piece) = picked {
                 return self.reserve_piece(piece, req.peer);
             }
             if let Some(result) = self.try_steal(&req, 3.0) {
@@ -177,15 +178,12 @@ impl PieceTracker {
 
         // Then check naturally ordered queued pieces
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
+        let queued = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
-
-        for piece in queued {
-            if (req.peer_has_piece)(piece) {
-                return self.reserve_piece(piece, req.peer);
-            }
+            .find(|p| self.is_available(*p) && (req.peer_has_piece)(*p));
+        if let Some(piece) = queued {
+            return self.reserve_piece(piece, req.peer);
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)
@@ -194,6 +192,11 @@ impl PieceTracker {
         }
 
         AcquireResult::NoneAvailable
+    }
+
+    /// qbt-rs: nobody is downloading the piece, and its hash isn't being checked.
+    fn is_available(&self, piece: ValidPieceIndex) -> bool {
+        !self.inflight.contains_key(&piece) && !self.hashing.contains(&piece)
     }
 
     /// Reserve a piece: remove from queue, add to inflight.
@@ -461,6 +464,59 @@ mod tests {
             }
         }
         assert_eq!(got, vec![2, 3, 4, 5, 0, 1]);
+    }
+
+    // qbt-rs: a piece whose hash is being checked isn't downloaded a second time.
+    #[test]
+    fn test_piece_being_hashed_is_not_handed_out() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let file_infos = make_test_file_infos(1);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let only = tracker.chunks().get_lengths().validate_piece_index(0);
+        let acquire = |tracker: &mut PieceTracker| {
+            tracker.acquire_piece(AcquireRequest {
+                peer: peer(1),
+                peer_avg_time: None,
+                // A stream reads it.
+                priority_pieces: only.into_iter(),
+                picking: None,
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| false,
+            })
+        };
+        assert!(matches!(acquire(&mut tracker), AcquireResult::Reserved(_)));
+        tracker.take_inflight(only.unwrap());
+        assert!(matches!(
+            acquire(&mut tracker),
+            AcquireResult::NoneAvailable
+        ));
+        tracker.mark_piece_hash_failed(only.unwrap());
+        assert!(matches!(acquire(&mut tracker), AcquireResult::Reserved(_)));
+    }
+
+    // qbt-rs: a file deselected while a peer downloads it isn't queued when that peer leaves.
+    #[test]
+    fn test_deselected_inflight_piece_is_not_requeued() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let file_infos = make_test_file_infos(1);
+        let only = tracker
+            .chunks()
+            .get_lengths()
+            .validate_piece_index(0)
+            .unwrap();
+        tracker.reserve_piece(only, peer(1));
+        tracker
+            .update_only_files(&file_infos, &HashSet::new())
+            .unwrap();
+        assert_eq!(tracker.release_pieces_owned_by(peer(1)), 1);
+        assert_eq!(tracker.chunks().iter_queued_piece_ids().count(), 0);
+        // Selected again: queued.
+        tracker
+            .update_only_files(&file_infos, &HashSet::from([0]))
+            .unwrap();
+        assert_eq!(tracker.chunks().iter_queued_piece_ids().count(), 1);
     }
 
     #[test]

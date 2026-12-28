@@ -2,7 +2,8 @@
 // rename_to() (files are renamed on disk for the ".!qB" extension and the ".unwanted" folder);
 // skip_marking_sparse() on Windows for preallocated files.
 // 2026-12-29: a file can be pending (new_pending(), ensure_created()): it isn't created until
-// something is written to it, so files the user didn't select are never created.
+// something is written to it, so files the user didn't select are never created. A write that
+// was cut short (disk full) is completed or reported, instead of failing the piece's hash check.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -31,8 +32,24 @@ impl OurFileExt for File {
         // pwrite_all goes through pwrite64 and takes the u64 as is, so past that point
         // write the two buffers one after the other instead.
         match nix::libc::off_t::try_from(offset) {
-            Ok(offset) => {
-                nix::sys::uio::pwritev(self, &bufs, offset).context("error calling pwritev")
+            Ok(off) => {
+                let written =
+                    nix::sys::uio::pwritev(self, &bufs, off).context("error calling pwritev")?;
+                // qbt-rs: pwritev may write only a part, e.g. when the disk gets full. Write the
+                // rest, which also reports why it was cut short.
+                let [a, b] = &bufs;
+                let rest = [
+                    &a[written.min(a.len())..],
+                    &b[written.saturating_sub(a.len())..],
+                ];
+                let mut offset = offset + written as u64;
+                for buf in rest {
+                    if !buf.is_empty() {
+                        self.pwrite_all(offset, buf)?;
+                        offset += buf.len() as u64;
+                    }
+                }
+                Ok(a.len() + b.len())
             }
             Err(_) => pwrite_all_unvectored(self, offset, bufs),
         }

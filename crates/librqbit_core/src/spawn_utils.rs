@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-29: spawn() has no periodic
+//   timer unless TRACE logging is on.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{borrow::Cow, fmt::Display};
 
 use tokio_util::sync::CancellationToken;
@@ -14,25 +18,20 @@ pub fn spawn<E: Display + Send + 'static>(
     let fut = async move {
         trace!("started");
         tokio::pin!(fut);
+        // qbt-rs: only when someone listens: every peer and every torrent has tasks, and each
+        // would wake up every 5 seconds for nothing.
+        let traced = tracing::enabled!(tracing::Level::TRACE);
         let mut trace_interval = tokio::time::interval(std::time::Duration::from_secs(5));
 
-        loop {
+        let result = loop {
             tokio::select! {
-                _ = trace_interval.tick() => {
-                    trace!("still running");
-                },
-                r = &mut fut => {
-                    match r {
-                        Ok(_) => {
-                            trace!("finished");
-                        }
-                        Err(e) => {
-                            error!("{name} finished with error: {:#}", e)
-                        }
-                    }
-                    return;
-                }
+                _ = trace_interval.tick(), if traced => trace!("still running"),
+                r = &mut fut => break r,
             }
+        };
+        match result {
+            Ok(_) => trace!("finished"),
+            Err(e) => error!("{name} finished with error: {:#}", e),
         }
     }
     .instrument(span);

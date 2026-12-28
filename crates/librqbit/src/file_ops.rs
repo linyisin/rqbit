@@ -2,13 +2,12 @@
 // torrents (BEP 52) are checked against their merkle subtree (`PieceHasher`) instead of SHA-1.
 // 2026-12-29: a piece the part file doesn't have is missing, and the rest of its file is
 // still checked (the file isn't broken; see storage/filesystem/part_file.rs).
+// 2026-12-29: pieces and chunks are mapped to files with files_in_range() instead of walking
+// the whole file list for every 16 KiB.
 
-use std::{
-    marker::PhantomData,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use buffers::{ByteBuf, ByteBufOwned};
 use librqbit_core::{
     lengths::{ChunkInfo, ValidPieceIndex},
@@ -20,10 +19,15 @@ use sha1w::{ISha1, Sha1};
 use tracing::{debug, trace, warn};
 
 use crate::{
-    file_info::FileInfo,
+    file_info::{FileInfo, files_in_range},
     storage::TorrentStorage,
     type_aliases::{BF, FileInfos, PeerHandle},
 };
+
+/// qbt-rs: `initial_check()` stopped because the user paused the torrent.
+#[derive(Debug, thiserror::Error)]
+#[error("initial check paused")]
+pub(crate) struct CheckPaused;
 
 /// qbt-rs: hashes the data of one piece. v1 and hybrid torrents use SHA-1 over the whole piece
 /// (padding included, as zeros). v2-only torrents hash 16 KiB blocks into a merkle subtree, and
@@ -78,7 +82,6 @@ pub(crate) struct FileOps<'a> {
     torrent: &'a ValidatedTorrentMetaV1Info<ByteBufOwned>,
     files: &'a dyn TorrentStorage,
     file_infos: &'a FileInfos,
-    phantom_data: PhantomData<Sha1>,
 }
 
 impl<'a> FileOps<'a> {
@@ -91,7 +94,6 @@ impl<'a> FileOps<'a> {
             torrent,
             files,
             file_infos,
-            phantom_data: PhantomData,
         }
     }
 
@@ -153,7 +155,7 @@ impl<'a> FileOps<'a> {
 
         for piece_info in self.torrent.lengths().iter_piece_infos() {
             if pause_requested.load(Ordering::Relaxed) {
-                bail!("initial check paused");
+                return Err(CheckPaused.into());
             }
 
             piece_files.clear();
@@ -236,48 +238,25 @@ impl<'a> FileOps<'a> {
 
         let mut h = self.piece_hasher();
         let piece_length = self.torrent.lengths().piece_length(piece_index);
-        let mut absolute_offset = self.torrent.lengths().piece_offset(piece_index);
+        let piece_offset = self.torrent.lengths().piece_offset(piece_index);
         let mut buf = vec![0u8; std::cmp::min(65536, piece_length as usize)];
 
-        let mut piece_remaining_bytes = piece_length as usize;
-
-        for (file_idx, fi) in self.file_infos.iter().enumerate() {
-            let file_len = fi.len;
-            if absolute_offset > file_len {
-                absolute_offset -= file_len;
-                continue;
-            }
-            let file_remaining_len = file_len - absolute_offset;
-
-            let to_read_in_file: usize =
-                std::cmp::min(file_remaining_len, piece_remaining_bytes as u64).try_into()?;
-            trace!(
-                "piece={}, file_idx={}, seeking to {}",
-                piece_index, file_idx, absolute_offset,
-            );
+        for part in files_in_range(self.file_infos, piece_offset, piece_length.into()) {
             update_hash_from_file(
-                file_idx,
-                fi,
-                absolute_offset,
+                part.file_idx,
+                part.file,
+                part.offset,
                 self.files,
                 &mut h,
                 &mut buf,
-                to_read_in_file,
+                part.len.try_into()?,
             )
             .with_context(|| {
                 format!(
-                    "error reading {to_read_in_file} bytes, file_id: {file_idx} (\"{:?}\")",
-                    fi.relative_filename
+                    "error reading {} bytes, file_id: {} ({:?})",
+                    part.len, part.file_idx, part.file.relative_filename
                 )
             })?;
-
-            piece_remaining_bytes -= to_read_in_file;
-
-            if piece_remaining_bytes == 0 {
-                break;
-            }
-
-            absolute_offset = 0;
         }
 
         match self.compare_piece_hash(piece_index.get(), h) {
@@ -286,11 +265,11 @@ impl<'a> FileOps<'a> {
                 Ok(true)
             }
             Some(false) => {
-                let piece_length = self.torrent.lengths().piece_length(piece_index);
-                let absolute_offset = self.torrent.lengths().piece_offset(piece_index);
                 warn!(
                     piece_length,
-                    absolute_offset, "the piece={} hash does not match", piece_index
+                    absolute_offset = piece_offset,
+                    "the piece={} hash does not match",
+                    piece_index
                 );
                 Ok(false)
             }
@@ -311,39 +290,25 @@ impl<'a> FileOps<'a> {
         if result_buf.len() < chunk_info.size as usize {
             anyhow::bail!("read_chunk(): not enough capacity in the provided buffer")
         }
-        let mut absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
-        let mut buf = result_buf;
+        let offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
+        let mut buf = &mut result_buf[..chunk_info.size as usize];
 
-        for (file_idx, file_info) in self.file_infos.iter().enumerate() {
-            let file_len = file_info.len;
-            if absolute_offset > file_len {
-                absolute_offset -= file_len;
-                continue;
-            }
-            let file_remaining_len = file_len - absolute_offset;
-            let to_read_in_file = std::cmp::min(file_remaining_len, buf.len() as u64).try_into()?;
-
-            trace!(
-                "piece={}, handle={}, file_idx={}, seeking to {}. To read chunk: {:?}",
-                chunk_info.piece_index, who_sent, file_idx, absolute_offset, &chunk_info
-            );
-            if file_info.attrs.padding {
-                buf[..to_read_in_file].fill(0);
+        for part in files_in_range(self.file_infos, offset, chunk_info.size.into()) {
+            trace!(?chunk_info, handle=%who_sent, ?part, "reading chunk");
+            let (this_file, rest) = buf.split_at_mut(part.len.try_into()?);
+            buf = rest;
+            if part.file.attrs.padding {
+                this_file.fill(0);
             } else {
                 self.files
-                    .pread_exact(file_idx, absolute_offset, &mut buf[..to_read_in_file])
+                    .pread_exact(part.file_idx, part.offset, this_file)
                     .with_context(|| {
-                        format!("error reading {file_idx} bytes, file_id: {to_read_in_file}")
+                        format!(
+                            "error reading {} bytes, file_id: {} ({:?})",
+                            part.len, part.file_idx, part.file.relative_filename
+                        )
                     })?;
             }
-
-            buf = &mut buf[to_read_in_file..];
-
-            if buf.is_empty() {
-                break;
-            }
-
-            absolute_offset = 0;
         }
 
         Ok(())
@@ -355,49 +320,25 @@ impl<'a> FileOps<'a> {
         data: &Piece<ByteBuf<'a>>,
         chunk_info: &ChunkInfo,
     ) -> anyhow::Result<()> {
-        let mut absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
+        let offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
         let mut data = DoubleBufHelper::new(data.data().0, data.data().1);
 
-        for (file_idx, file_info) in self.file_infos.iter().enumerate() {
-            let file_len = file_info.len;
-            if absolute_offset > file_len {
-                absolute_offset -= file_len;
-                continue;
-            }
-
-            let remaining_len = file_len - absolute_offset;
-            let to_write = std::cmp::min(data.len() as u64, remaining_len).try_into()?;
-
-            trace!(
-                "piece={}, chunk={:?}, handle={}, begin={}, file={}, writing {} bytes at {}",
-                chunk_info.piece_index,
-                chunk_info,
-                who_sent,
-                chunk_info.offset,
-                file_idx,
-                to_write,
-                absolute_offset
-            );
-            let slices = data.as_ioslices(to_write);
-            debug_assert_eq!(slices[0].len() + slices[1].len(), to_write);
-            if !file_info.attrs.padding {
+        for part in files_in_range(self.file_infos, offset, data.len() as u64) {
+            trace!(?chunk_info, handle=%who_sent, ?part, "writing chunk");
+            let to_write = part.len.try_into()?;
+            if !part.file.attrs.padding {
                 let written = self
                     .files
-                    .pwrite_all_vectored(file_idx, absolute_offset, slices)
+                    .pwrite_all_vectored(part.file_idx, part.offset, data.as_ioslices(to_write))
                     .with_context(|| {
                         format!(
-                            "error writing to file {file_idx} (\"{:?}\")",
-                            file_info.relative_filename
+                            "error writing to file {} ({:?})",
+                            part.file_idx, part.file.relative_filename
                         )
                     })?;
                 debug_assert_eq!(written, to_write);
             }
             data.advance(to_write);
-            if data.is_empty() {
-                break;
-            }
-
-            absolute_offset = 0;
         }
 
         Ok(())

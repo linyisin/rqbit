@@ -44,16 +44,14 @@ impl ConnectionLimit {
         let new = limit.unwrap_or(UNLIMITED).min(UNLIMITED);
         let old = self.limit.swap(new, Ordering::Relaxed);
         if new > old {
-            let mut add = new - old;
+            let add = new - old;
             // Pay back debt first.
-            let _ = self
-                .debt
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
-                    let paid = debt.min(add);
-                    add -= paid;
-                    Some(debt - paid)
-                });
-            self.sem.add_permits(add);
+            let (Ok(debt) | Err(debt)) =
+                self.debt
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
+                        Some(debt.saturating_sub(add))
+                    });
+            self.sem.add_permits(add.saturating_sub(debt));
         } else if new < old {
             let remove = old - new;
             let forgotten = self.sem.forget_permits(remove);

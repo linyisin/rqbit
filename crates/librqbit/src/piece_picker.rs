@@ -197,10 +197,12 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Pick one of `candidates` (queued pieces the peer has).
+/// Pick one of `candidates` (queued pieces the peer has). `available` is the expensive part of
+/// "can be reserved": it is only asked about pieces that would be picked otherwise.
 pub fn pick(
     candidates: impl Iterator<Item = ValidPieceIndex>,
     opts: &PickOptions<'_>,
+    available: impl Fn(ValidPieceIndex) -> bool,
 ) -> Option<ValidPieceIndex> {
     let priority = |p: ValidPieceIndex| {
         opts.priorities
@@ -208,28 +210,43 @@ pub fn pick(
             .copied()
             .unwrap_or(DEFAULT_PRIORITY)
     };
-    let rarity = |p: ValidPieceIndex| {
-        (
-            opts.availability.get(p.get_usize()),
-            mix(u64::from(p.get()) ^ opts.seed),
-        )
-    };
+    let shuffle = |p: ValidPieceIndex| mix(u64::from(p.get()) ^ opts.seed);
+    let rarity = |p: ValidPieceIndex| (opts.availability.get(p.get_usize()), shuffle(p));
     if opts.sequential {
         let mut top: Option<(ValidPieceIndex, (u32, u64))> = None;
         let mut first: Option<ValidPieceIndex> = None;
         for p in candidates {
             if priority(p) >= TOP_PRIORITY {
                 let key = rarity(p);
-                if top.as_ref().is_none_or(|(_, k)| key < *k) {
+                if top.as_ref().is_none_or(|(_, k)| key < *k) && available(p) {
                     top = Some((p, key));
                 }
-            } else if first.is_none_or(|f| p.get() < f.get()) {
+            } else if first.is_none_or(|f| p.get() < f.get()) && available(p) {
                 first = Some(p);
             }
         }
         return top.map(|(p, _)| p).or(first);
     }
-    candidates.min_by_key(|&p| (std::cmp::Reverse(priority(p)), rarity(p)))
+    let mut best: Option<(ValidPieceIndex, _)> = None;
+    for p in candidates {
+        // The tie-break hash is only needed for pieces that are as good as the best so far.
+        let key = (
+            std::cmp::Reverse(priority(p)),
+            opts.availability.get(p.get_usize()),
+        );
+        let better = match &best {
+            None => true,
+            Some((b, best_key)) => match key.cmp(best_key) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => shuffle(p) < shuffle(*b),
+            },
+        };
+        if better && available(p) {
+            best = Some((p, key));
+        }
+    }
+    best.map(|(p, _)| p)
 }
 
 #[cfg(test)]
@@ -237,6 +254,13 @@ mod tests {
     use super::*;
     use librqbit_core::lengths::Lengths;
     use librqbit_core::torrent_metainfo::FileDetailsAttrs;
+
+    fn pick(
+        candidates: impl Iterator<Item = ValidPieceIndex>,
+        opts: &PickOptions<'_>,
+    ) -> Option<ValidPieceIndex> {
+        super::pick(candidates, opts, |_| true)
+    }
 
     fn lengths(pieces: u32) -> Lengths {
         Lengths::new(u64::from(pieces) * 16384, 16384).unwrap()

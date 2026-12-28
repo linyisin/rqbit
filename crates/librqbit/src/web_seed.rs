@@ -105,45 +105,6 @@ pub fn file_url(base: &url::Url, name: &[u8], path: Option<&[&[u8]]>) -> Option<
     url::Url::parse(&url).ok()
 }
 
-/// Where a file lies in the torrent, as needed for range requests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileSpan {
-    pub offset: u64,
-    pub len: u64,
-    pub padding: bool,
-}
-
-/// A part of a piece that comes from one file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Segment {
-    pub file: usize,
-    /// Offset inside the file.
-    pub start: u64,
-    pub len: u64,
-    /// Padding file: all zeros, not requested.
-    pub padding: bool,
-}
-
-/// Splits the torrent byte range `[offset, offset + len)` into per-file segments.
-pub fn segments(files: &[FileSpan], offset: u64, len: u64) -> Vec<Segment> {
-    let end = offset + len;
-    files
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.len > 0 && f.offset < end && f.offset + f.len > offset)
-        .map(|(file, f)| {
-            let start = offset.max(f.offset);
-            let stop = end.min(f.offset + f.len);
-            Segment {
-                file,
-                start: start - f.offset,
-                len: stop - start,
-                padding: f.padding,
-            }
-        })
-        .collect()
-}
-
 /// The address used in the piece tracker for pieces a web seed is downloading.
 ///
 /// Web seeds aren't peers, but the piece tracker records the owner of every in-flight piece by
@@ -339,82 +300,6 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "http://h/pub/Name/sub%20dir/a%23b.txt"
-        );
-    }
-
-    #[test]
-    fn pieces_split_across_files() {
-        let files = [
-            FileSpan {
-                offset: 0,
-                len: 10,
-                padding: false,
-            },
-            FileSpan {
-                offset: 10,
-                len: 0,
-                padding: false,
-            },
-            FileSpan {
-                offset: 10,
-                len: 6,
-                padding: true,
-            },
-            FileSpan {
-                offset: 16,
-                len: 40,
-                padding: false,
-            },
-        ];
-        assert_eq!(
-            segments(&files, 0, 16),
-            vec![
-                Segment {
-                    file: 0,
-                    start: 0,
-                    len: 10,
-                    padding: false
-                },
-                Segment {
-                    file: 2,
-                    start: 0,
-                    len: 6,
-                    padding: true
-                },
-            ],
-            "empty files are skipped"
-        );
-        assert_eq!(
-            segments(&files, 32, 16),
-            vec![Segment {
-                file: 3,
-                start: 16,
-                len: 16,
-                padding: false
-            }]
-        );
-        assert_eq!(
-            segments(&files, 8, 10),
-            vec![
-                Segment {
-                    file: 0,
-                    start: 8,
-                    len: 2,
-                    padding: false
-                },
-                Segment {
-                    file: 2,
-                    start: 0,
-                    len: 6,
-                    padding: true
-                },
-                Segment {
-                    file: 3,
-                    start: 0,
-                    len: 2,
-                    padding: false
-                },
-            ]
         );
     }
 

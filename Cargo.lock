@@ -3267,7 +3267,6 @@ version = "9.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
- "backon",
  "byteorder",
  "futures",
  "itertools 0.16.0",

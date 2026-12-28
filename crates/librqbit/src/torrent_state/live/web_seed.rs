@@ -32,21 +32,18 @@ use tracing::{debug, debug_span, trace};
 use super::{AtomicPeerCounters, TorrentStateLive, TorrentStateLocked, write_to_disk};
 use crate::{
     Error,
+    file_info::files_in_range,
     piece_tracker::{AcquireRequest, AcquireResult},
     type_aliases::PeerHandle,
-    web_seed::{FileSpan, WebSeed, file_url, pseudo_addr, segments},
+    web_seed::{WebSeed, file_url, pseudo_addr},
 };
 
 const PIPELINE: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const RETRY: Duration = Duration::from_secs(30);
 
-/// The files of the torrent as seen from one web seed.
-struct SeedFiles {
-    /// `None` if the file name can't be turned into a URL.
-    urls: Vec<Option<url::Url>>,
-    spans: Vec<FileSpan>,
-}
+/// The URL of every file on one web seed; `None` if the file name can't be turned into one.
+type SeedUrls = Vec<Option<url::Url>>;
 
 /// Why a web seed stopped; it is retried after `retry_after`.
 struct SeedError {
@@ -92,12 +89,11 @@ impl TorrentStateLive {
         );
     }
 
-    fn web_seed_files(&self, base: &url::Url) -> SeedFiles {
+    fn web_seed_urls(&self, base: &url::Url) -> SeedUrls {
         let info = &self.metadata.info;
         let name = info.info().name.as_ref().map(|n| n.as_ref().to_vec());
         let multi_file = info.is_multi_file();
-        let urls = info
-            .iter_file_details()
+        info.iter_file_details()
             .map(|fd| {
                 let components: Vec<&[u8]> = fd.filename.iter_components_bytes().collect();
                 if multi_file {
@@ -106,18 +102,7 @@ impl TorrentStateLive {
                     file_url(base, components.first()?, None)
                 }
             })
-            .collect();
-        let spans = self
-            .metadata
-            .file_infos
-            .iter()
-            .map(|f| FileSpan {
-                offset: f.offset_in_torrent,
-                len: f.len,
-                padding: f.attrs.padding,
-            })
-            .collect();
-        SeedFiles { urls, spans }
+            .collect()
     }
 
     async fn task_web_seed(
@@ -149,7 +134,7 @@ impl TorrentStateLive {
         client: reqwest::Client,
         slots: Arc<Semaphore>,
     ) -> crate::Result<()> {
-        let files = self.web_seed_files(&seed.url);
+        let urls = self.web_seed_urls(&seed.url);
         let counters = AtomicPeerCounters::default();
         loop {
             if self.is_finished() {
@@ -159,7 +144,7 @@ impl TorrentStateLive {
             let permit = slots.acquire().await.map_err(|_| Error::TorrentIsNotLive)?;
             seed.set_active(true);
             let result = self
-                .web_seed_round(&client, &files, addr, &counters, seed)
+                .web_seed_round(&client, &urls, addr, &counters, seed)
                 .await;
             drop(permit);
             match result {
@@ -188,7 +173,7 @@ impl TorrentStateLive {
     async fn web_seed_round(
         &self,
         client: &reqwest::Client,
-        files: &SeedFiles,
+        urls: &SeedUrls,
         addr: PeerHandle,
         counters: &AtomicPeerCounters,
         seed: &WebSeed,
@@ -198,7 +183,7 @@ impl TorrentStateLive {
             while inflight.len() < PIPELINE {
                 match self.web_seed_acquire(addr, counters)? {
                     Some(piece) => inflight
-                        .push(self.web_seed_piece(client, files, addr, counters, seed, piece)),
+                        .push(self.web_seed_piece(client, urls, addr, counters, seed, piece)),
                     None => break,
                 }
             }
@@ -245,7 +230,7 @@ impl TorrentStateLive {
     async fn web_seed_piece(
         &self,
         client: &reqwest::Client,
-        files: &SeedFiles,
+        urls: &SeedUrls,
         addr: PeerHandle,
         counters: &AtomicPeerCounters,
         seed: &WebSeed,
@@ -255,22 +240,21 @@ impl TorrentStateLive {
         let len = u64::from(self.lengths.piece_length(piece));
         #[allow(clippy::cast_possible_truncation)]
         let mut data = Vec::with_capacity(len as usize);
-        for segment in segments(&files.spans, offset, len) {
+        for part in files_in_range(&self.metadata.file_infos, offset, len) {
             #[allow(clippy::cast_possible_truncation)]
-            if segment.padding {
-                data.resize(data.len() + segment.len as usize, 0);
+            if part.file.attrs.padding {
+                data.resize(data.len() + part.len as usize, 0);
                 continue;
             }
-            let url = files.urls[segment.file]
+            let url = urls[part.file_idx]
                 .as_ref()
                 .ok_or_else(|| SeedError::new("a file name can't be expressed as a URL"))?;
-            let file_len = files.spans[segment.file].len;
             self.web_seed_fetch(
                 client,
                 url,
-                segment.start,
-                segment.len,
-                file_len,
+                part.offset,
+                part.len,
+                part.file.len,
                 &mut data,
                 counters,
                 seed,

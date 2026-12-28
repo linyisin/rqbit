@@ -2,6 +2,7 @@
 // (PeerStates::availability), kept in sync with live peers' bitfields.
 //   - 2026-12-28: a dead peer that a tracker, DHT or PEX names again is retried after a minute
 //     instead of waiting out its whole backoff (upstream #363, libtorrent's min_reconnect_time).
+//   - 2026-12-29: the peer table is bounded (make_room_for).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
@@ -23,6 +24,10 @@ use super::peer::{LivePeerState, Peer, PeerRx, PeerState, PeerTx};
 /// qbt-rs: how long a dead peer waits at least before a source naming it again gets it retried
 /// (libtorrent's min_reconnect_time).
 const MIN_RECONNECT_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// qbt-rs: the most peers a torrent remembers (libtorrent's max_peerlist_size). Every incoming
+/// connection comes from a new port, so without a bound a torrent seeded for weeks only grows.
+pub(crate) const MAX_KNOWN_PEERS: usize = 3000;
 
 pub mod stats;
 
@@ -51,8 +56,42 @@ impl PeerStates {
         self.stats.snapshot()
     }
 
+    /// qbt-rs: when the table is full, forget the peers that are of least use to make room for
+    /// `addr`: disconnected ones, first those that called us and whose address can't be connected
+    /// to, then the ones dead for longest. Returns whether there is room (or `addr` is known).
+    pub fn make_room_for(&self, addr: SocketAddr) -> bool {
+        if self.states.len() < MAX_KNOWN_PEERS || self.states.contains_key(&addr) {
+            return true;
+        }
+        let idle = |p: &Peer| matches!(p.get_state(), PeerState::Dead | PeerState::NotNeeded);
+        let mut candidates: Vec<_> = self
+            .states
+            .iter()
+            .filter(|e| idle(e.value()))
+            .map(|e| {
+                let p = e.value();
+                let connectable = p.outgoing_address == Some(*e.key());
+                // None (not dead, just not needed) goes last.
+                let dead_since = p.stats.dead_since;
+                ((connectable, dead_since.is_none(), dead_since), *e.key())
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(key, _)| *key);
+        let mut removed = 0usize;
+        for (_, addr) in candidates.into_iter().take(MAX_KNOWN_PEERS / 10) {
+            if let Some((_, p)) = self.states.remove_if(&addr, |_, p| idle(p)) {
+                p.destroy(self);
+                removed += 1;
+            }
+        }
+        removed > 0
+    }
+
     pub fn add_if_not_seen(&self, addr: SocketAddr) -> Option<PeerHandle> {
         use dashmap::mapref::entry::Entry;
+        if !self.make_room_for(addr) {
+            return None;
+        }
         match self.states.entry(addr) {
             Entry::Occupied(mut occ) => {
                 // qbt-rs (upstream #363): after the network was down for a while every peer has
@@ -253,6 +292,26 @@ mod tests {
             .unwrap()
             .unwrap();
         (addr, rx)
+    }
+
+    // qbt-rs: the table is bounded: disconnected peers make room for new ones, others stay.
+    #[test]
+    fn full_table_forgets_disconnected_peers() {
+        let peers = make_peer_states();
+        let addr = |i: usize| SocketAddr::from(([10, 0, (i >> 8) as u8, i as u8], 6881));
+        for i in 0..MAX_KNOWN_PEERS {
+            assert!(peers.add_if_not_seen(addr(i)).is_some());
+        }
+        let new: SocketAddr = "192.0.2.1:6881".parse().unwrap();
+        assert_eq!(peers.add_if_not_seen(new), None, "everyone is queued");
+
+        for i in 0..10 {
+            peers.with_peer_mut(addr(i), "test", |p| p.set_state(PeerState::Dead, &peers));
+        }
+        assert_eq!(peers.add_if_not_seen(new), Some(new));
+        assert_eq!(peers.states.len(), MAX_KNOWN_PEERS - 10 + 1);
+        assert_eq!(peers.stats().dead, 0);
+        assert_eq!(peers.stats().queued as usize, peers.states.len());
     }
 
     // qbt-rs (upstream #363): a dead peer named again by a source is queued once it has waited

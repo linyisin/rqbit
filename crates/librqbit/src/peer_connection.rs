@@ -5,6 +5,7 @@
 //   - 2026-11-22: an empty client name leaves "v" out of the extended handshake (anonymous mode).
 //   - 2026-11-22: the Fast extension (BEP 6): when both sides support it, the first message is a
 //     bitfield, "have all" or "have none" (serialize_bitfield_message_to_buf gets `fast`).
+//   - 2026-12-29: PeerConnectionHandler::start_upload() (blocks the peer cancelled aren't sent).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -67,6 +68,11 @@ pub trait PeerConnectionHandler {
     async fn on_received_message(&self, msg: Message<'_>) -> anyhow::Result<()>;
     fn should_transmit_have(&self, id: ValidPieceIndex) -> bool;
     fn on_uploaded_bytes(&self, bytes: u32);
+    /// qbt-rs: a queued block is about to be read and sent; `false` if the peer doesn't want it
+    /// anymore.
+    fn start_upload(&self, _chunk: &ChunkInfo) -> bool {
+        true
+    }
     fn read_chunk(&self, chunk: &ChunkInfo, buf: &mut [u8]) -> anyhow::Result<()>;
     fn update_my_extended_handshake(
         &self,
@@ -505,6 +511,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         .serialize(&mut *write_buf, ext_msg_ids)?
                     }
                     WriterRequest::ReadChunkRequest(chunk) => {
+                        if !self.handler.start_upload(&chunk) {
+                            continue;
+                        }
                         #[allow(unused_mut)]
                         let mut skip_reading_for_e2e_tests = false;
 

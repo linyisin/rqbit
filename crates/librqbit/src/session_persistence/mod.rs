@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-29: SerializedTorrent can be
+// compared (json.rs doesn't write what is stored already).
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 pub mod json;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -17,7 +21,7 @@ use crate::{
     torrent_state::ManagedTorrentHandle,
 };
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct SerializedTorrent {
     #[serde(
         serialize_with = "serialize_info_hash",

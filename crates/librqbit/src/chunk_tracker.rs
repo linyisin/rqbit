@@ -281,7 +281,9 @@ impl ChunkTracker {
             return;
         }
         debug!("marking piece={} as broken", index);
-        self.queue_pieces.set(index.get() as usize, true);
+        // qbt-rs: not a piece whose files were deselected while it was downloading.
+        let wanted = self.selected[index.get() as usize];
+        self.queue_pieces.set(index.get() as usize, wanted);
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
         }

@@ -1,5 +1,6 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17:
 //   - file_download_order(): configurable per-file download priorities.
+//   - 2026-12-29: files_in_range(), used wherever a part of the torrent is mapped to its files.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::path::PathBuf;
@@ -15,7 +16,43 @@ pub struct FileInfo {
     pub len: u64,
 }
 
-// Iterate file pieces in the following order: first, last, everything else from start to end.
+/// qbt-rs: a part of a torrent that is in one file.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilePart<'a> {
+    pub file_idx: usize,
+    pub file: &'a FileInfo,
+    /// Offset inside the file.
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// qbt-rs: the files that bytes `offset..offset + len` of the torrent are in, in order.
+/// Empty files are never among them. Every block read or written goes through here, so the
+/// first file is found with a binary search (torrents can have 100k files).
+pub(crate) fn files_in_range(
+    file_infos: &[FileInfo],
+    offset: u64,
+    len: u64,
+) -> impl Iterator<Item = FilePart<'_>> {
+    let end = offset + len;
+    let first = file_infos.partition_point(|f| f.offset_in_torrent + f.len <= offset);
+    file_infos[first..]
+        .iter()
+        .zip(first..)
+        .take_while(move |(f, _)| f.offset_in_torrent < end)
+        .map(move |(file, file_idx)| {
+            let start = offset.max(file.offset_in_torrent);
+            let stop = end.min(file.offset_in_torrent + file.len);
+            FilePart {
+                file_idx,
+                file,
+                offset: start - file.offset_in_torrent,
+                len: stop - start,
+            }
+        })
+        .filter(|part| part.len > 0)
+}
+
 /// qbt-rs: the order in which files are downloaded.
 ///
 /// Files with a higher priority come first; files with the same priority keep the previous
@@ -38,6 +75,7 @@ pub(crate) fn file_download_order(
     order
 }
 
+// Iterate file pieces in the following order: first, last, everything else from start to end.
 fn iter_piece_priorities(range: std::ops::Range<usize>) -> impl Iterator<Item = usize> {
     // First and last of each file first, then the rest of pieces in that file.
     let r = range;
@@ -89,6 +127,40 @@ mod tests {
                 len: 1,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_files_in_range() {
+        // a: 0..10, empty: 10..10, pad: 10..16, b: 16..56, c: 56..66
+        let mut offset = 0;
+        let files: Vec<super::FileInfo> =
+            [("a", 10u64), ("e", 0), ("pad", 6), ("b", 40), ("c", 10)]
+                .into_iter()
+                .map(|(name, len)| {
+                    let f = super::FileInfo {
+                        relative_filename: name.into(),
+                        offset_in_torrent: offset,
+                        piece_range: 0..1,
+                        attrs: Default::default(),
+                        len,
+                    };
+                    offset += len;
+                    f
+                })
+                .collect();
+        let parts = |offset, len| -> Vec<(usize, u64, u64)> {
+            super::files_in_range(&files, offset, len)
+                .map(|p| (p.file_idx, p.offset, p.len))
+                .collect()
+        };
+        // The empty file is skipped and doesn't hide the files after it.
+        assert_eq!(parts(0, 32), vec![(0, 0, 10), (2, 0, 6), (3, 0, 16)]);
+        // Starting exactly where a file starts.
+        assert_eq!(parts(10, 1), vec![(2, 0, 1)]);
+        assert_eq!(parts(16, 16), vec![(3, 0, 16)]);
+        assert_eq!(parts(48, 100), vec![(3, 32, 8), (4, 0, 10)]);
+        assert_eq!(parts(66, 10), vec![]);
+        assert_eq!(parts(5, 0), vec![]);
     }
 
     #[test]
