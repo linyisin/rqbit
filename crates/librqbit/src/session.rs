@@ -1,8 +1,4 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17:
-//   - add_torrent: allocate torrent ids atomically when session persistence is enabled, so
-//     concurrent adds no longer collide (see the "qbt-rs modification" comment below).
-//   - 2026-12-28: from upstream 582a0d9c, an id that a different torrent already uses is an
-//     error instead of AlreadyManaged with the wrong handle.
 //   - 2026-12-28: trackers get the bytes received from peers as `downloaded` (upstream #793).
 //   - 2026-12-28: stop() also waits (up to 5 s) for the paused torrents' bitfields to be
 //     written (upstream #735); flush_bitfields() writes them without stopping.
@@ -1942,13 +1938,7 @@ impl Session {
         let id = if let Some(id) = opts.preferred_id {
             id
         } else if let Some(p) = self.persistence.as_ref() {
-            // qbt-rs modification: `p.next_id()` is "largest persisted id + 1", so two adds running
-            // concurrently (before the first one is persisted) used to get the same id, and the
-            // second one was wrongly reported as `AlreadyManaged` because of an `*eid == id` check
-            // below (now an error). Allocate from the atomic counter instead, never going below the persisted value.
-            let persisted_next = p.next_id().await?;
-            self.next_id.fetch_max(persisted_next, Ordering::Relaxed);
-            self.next_id.fetch_add(1, Ordering::Relaxed)
+            p.next_id().await?
         } else {
             self.next_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1967,9 +1957,6 @@ impl Session {
             }) {
                 return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
             }
-            // qbt-rs, from upstream 582a0d9c: an id used by a different torrent is an error, not
-            // "already managed" with the other torrent's handle (the add would look successful
-            // although the torrent was never added).
             if let Some(existing) = g.torrents.get(&id) {
                 bail!(
                     "torrent id {id} is already used by a different torrent {:?}",

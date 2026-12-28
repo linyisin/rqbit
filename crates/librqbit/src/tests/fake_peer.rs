@@ -1,6 +1,3 @@
-// Added by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-28. Licensed under Apache-2.0 like
-// the rest of rqbit.
-
 //! A wire-level fake peer and small session fixtures for tests that need to control every
 //! message of a connection, and the moment it is sent.
 //!

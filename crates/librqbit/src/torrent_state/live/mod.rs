@@ -2044,9 +2044,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn should_transmit_have(&self, _id: ValidPieceIndex) -> bool {
-        // qbt-rs: "have" goes to every peer, also those that have the piece already, like
-        // libtorrent (send_redundant_have defaults to true). A super seeder only learns this way
-        // that we finished a piece it announced to us.
+        // Announce every completed piece, also one the peer's bitfield already claims. Leaving
+        // such HAVEs out makes us look like a peer that doesn't report its progress, which
+        // anti-leech tools (e.g. PeerBanHelper's ProgressCheatBlocker) take as a cheating
+        // client and ban.
         !self.state.shared.options.disable_upload()
     }
 

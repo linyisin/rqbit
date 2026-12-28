@@ -1,7 +1,5 @@
-// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17 to 2026-12-28: registers
-// the e2e test modules added by qbt-rs (encryption, recheck, file priority, move storage, tracker
-// status, web seed, v2, piece picking, choker, fast extension, super seeding, peer exchange, connection limits, custom trackers, HTTP proxy, anonymous mode, excluded file names, connect peer, editing trackers, content layout, wasted bytes, disk options, merging trackers), and two upstream modules picked from rqbit's main branch
-// after 9.1.0 (fake_peer, e2e_have); announce events; the bitfield saved on stop; requests after a choke.
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17 to 2026-12-29: registers
+// the e2e test modules added by qbt-rs.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 mod e2e;
