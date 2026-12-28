@@ -1,3 +1,9 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-28: a request's entry in
+// inflight_by_transaction_id is removed by a guard, also when the request future is dropped (a
+// paused torrent's search is aborted), so unanswered requests no longer stay forever
+// (upstream #798).
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{
     cmp::Reverse,
     net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -54,6 +60,19 @@ pub struct DhtStats {
     pub outstanding_requests: usize,
     pub routing_table_size: usize,
     pub routing_table_size_v6: usize,
+}
+
+/// qbt-rs: removes a request from `inflight_by_transaction_id` when it ends, however it ends
+/// (upstream #798).
+struct InflightGuard<'a> {
+    dht: &'a DhtState,
+    key: (u16, SocketAddr),
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.dht.inflight_by_transaction_id.remove(&self.key);
+    }
 }
 
 struct OutstandingRequest {
@@ -625,31 +644,28 @@ impl DhtState {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.inflight_by_transaction_id
             .insert(key, OutstandingRequest { done: tx });
+        // qbt-rs (upstream #798): removes the entry on every way out, including this future
+        // being dropped.
+        let _inflight = InflightGuard { dht: self, key };
         trace!("sending {message:?}");
-        match self.worker_sender.send(WorkerSendRequest {
-            our_tid: Some(tid),
-            message,
-            addr,
-        }) {
-            Ok(_) => {}
-            Err(_) => {
-                self.inflight_by_transaction_id.remove(&key);
-                return Err(Error::DhtDead);
-            }
-        };
+        if self
+            .worker_sender
+            .send(WorkerSendRequest {
+                our_tid: Some(tid),
+                message,
+                addr,
+            })
+            .is_err()
+        {
+            return Err(Error::DhtDead);
+        }
         match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
             Ok(Ok(r)) => r.map(|r| {
                 trace!("received {r:?}");
                 r
             }),
-            Ok(Err(_)) => {
-                self.inflight_by_transaction_id.remove(&key);
-                Err(Error::DhtDead)
-            }
-            Err(_) => {
-                self.inflight_by_transaction_id.remove(&key);
-                Err(Error::ResponseTimeout(RESPONSE_TIMEOUT))
-            }
+            Ok(Err(_)) => Err(Error::DhtDead),
+            Err(_) => Err(Error::ResponseTimeout(RESPONSE_TIMEOUT)),
         }
     }
 
@@ -1497,5 +1513,38 @@ mod tests {
         // Some platforms refuse to send a datagram this large, which is fine.
         let _ = silent.send_to(&[0u8; 20_000], dht.listen_addr()).await;
         assert_answers_ping(&dht).await;
+    }
+
+    // qbt-rs (upstream #798): a request whose future is dropped before an answer (a paused
+    // torrent's search is aborted) leaves nothing in inflight_by_transaction_id.
+    #[tokio::test]
+    async fn test_dropped_request_is_not_left_inflight() {
+        let bootstrap = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dht = start_dht(bootstrap.local_addr().unwrap()).await;
+        // Never answers.
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = silent.local_addr().unwrap();
+        let to_target = |dht: &Dht| {
+            dht.inflight_by_transaction_id
+                .iter()
+                .filter(|e| e.key().1 == target)
+                .count()
+        };
+
+        let request = tokio::spawn({
+            let dht = dht.clone();
+            async move { dht.request(super::Request::Ping, target).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while to_target(&dht) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the request was never sent");
+
+        request.abort();
+        let _ = request.await;
+        assert_eq!(to_target(&dht), 0);
     }
 }

@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-28: wait_flushed() lets
+// Session::stop wait for bitfields still being written (upstream #735).
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use crate::{api::TorrentIdOrHash, bitv::BitV, type_aliases::BF};
 
 #[async_trait::async_trait]
@@ -9,6 +13,8 @@ pub trait BitVFactory: Send + Sync {
         id: TorrentIdOrHash,
         b: BF,
     ) -> anyhow::Result<Box<dyn BitV>>;
+    /// qbt-rs: returns once the bitfields queued for writing so far are on disk.
+    async fn wait_flushed(&self) {}
 }
 
 pub struct NonPersistentBitVFactory {}

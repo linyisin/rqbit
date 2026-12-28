@@ -9,6 +9,12 @@
 //   - 2026-11-26: trackers added while running (TrackerStatuses::add) start announcing right
 //     away, removed ones stop before their next announce; a reannounce can target some trackers
 //     only. The stream keeps running while it has no trackers left (more can be added).
+//   - 2026-12-28: the next announce waits `interval` (with `min interval` as a lower bound), not
+//     `min interval` (upstream issue #730), kept between 5 minutes and a week like libtorrent.
+//   - 2026-12-28: announce events like libtorrent (AnnounceEvents): "started" once, "completed"
+//     once and right away when the download finishes, none on regular announces (UDP used to
+//     send started/completed every time); `downloaded` is the bytes received from peers
+//     (upstream issue #793); UDP trackers honour force_tracker_interval like HTTP ones.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::collections::HashSet;
@@ -72,6 +78,19 @@ impl std::error::Error for HttpTrackerFailure {}
 /// qbt-rs: how long one HTTP announce or scrape may take (libtorrent's tracker_completion_timeout).
 const HTTP_TRACKER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// qbt-rs: bounds for the announce interval a tracker asks for, like libtorrent
+/// (`settings_pack::min_announce_interval`, 5 minutes, "mitigates hammering mis-configured
+/// trackers"; at most a week, `udp_tracker_connection.cpp`).
+const MIN_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const MAX_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// qbt-rs: the wait before the next regular announce. It is `interval`; `min interval` is only a
+/// lower bound (upstream issue #730: rqbit used to announce every `min interval`).
+fn announce_interval(interval: u64, min_interval: Option<u64>) -> Duration {
+    Duration::from_secs(interval.max(min_interval.unwrap_or(0)))
+        .clamp(MIN_ANNOUNCE_INTERVAL, MAX_ANNOUNCE_INTERVAL)
+}
+
 /// qbt-rs: a GET to an HTTP tracker, with [`HTTP_TRACKER_TIMEOUT`]. The session's client is also
 /// used for web seeds and big downloads, so the timeout is set per request.
 fn http_tracker_get(client: &reqwest::Client, url: Url) -> reqwest::RequestBuilder {
@@ -80,7 +99,8 @@ fn http_tracker_get(client: &reqwest::Client, url: Url) -> reqwest::RequestBuild
 
 fn error_state(e: &anyhow::Error) -> TrackerStatusState {
     if e.downcast_ref::<HttpTrackerFailure>().is_some()
-        || e.downcast_ref::<tracker_comms_udp::TrackerReplyError>().is_some()
+        || e.downcast_ref::<tracker_comms_udp::TrackerReplyError>()
+            .is_some()
     {
         TrackerStatusState::TrackerError
     } else {
@@ -110,7 +130,11 @@ pub enum TrackerCommsStatsState {
 #[derive(Default)]
 pub struct TrackerCommsStats {
     pub uploaded_bytes: u64,
+    /// Bytes we have (verified pieces): `left` and "completed" come from it.
     pub downloaded_bytes: u64,
+    /// qbt-rs: bytes received from peers, reported as `downloaded` (upstream issue #793: seeding
+    /// data we already had used to report the whole torrent as downloaded on every announce).
+    pub fetched_bytes: u64,
     pub total_bytes: u64,
     pub torrent_state: TrackerCommsStatsState,
 }
@@ -133,6 +157,98 @@ impl TrackerCommsStats {
 pub trait TorrentStatsProvider: Send + Sync {
     fn get(&self) -> TrackerCommsStats;
 }
+
+/// qbt-rs: the event of one announce (BEP 3 / BEP 15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnounceEvent {
+    None,
+    Started,
+    Completed,
+    Stopped,
+}
+
+impl AnnounceEvent {
+    fn http(self) -> Option<tracker_comms_http::TrackerRequestEvent> {
+        use tracker_comms_http::TrackerRequestEvent as E;
+        match self {
+            AnnounceEvent::None => None,
+            AnnounceEvent::Started => Some(E::Started),
+            AnnounceEvent::Completed => Some(E::Completed),
+            AnnounceEvent::Stopped => Some(E::Stopped),
+        }
+    }
+
+    fn udp(self) -> u32 {
+        use tracker_comms_udp::*;
+        match self {
+            AnnounceEvent::None => EVENT_NONE,
+            AnnounceEvent::Started => EVENT_STARTED,
+            AnnounceEvent::Completed => EVENT_COMPLETED,
+            AnnounceEvent::Stopped => EVENT_STOPPED,
+        }
+    }
+}
+
+/// qbt-rs: which events one tracker still has to get, like libtorrent's `announce_infohash`
+/// (`start_sent`, `complete_sent`) and `torrent::send_tracker_request`: "started" on the first
+/// announce, "completed" once when the download finishes, nothing on the regular announces.
+/// Upstream sent "started" on every UDP announce while downloading and "completed" on every UDP
+/// announce while seeding, and never sent "completed" over HTTP.
+#[derive(Default)]
+struct AnnounceEvents {
+    started_sent: bool,
+    complete_sent: bool,
+    /// Seen running without all the data: only such a torrent sends "completed". One that is
+    /// complete when it starts running (added as a seed, or checked complete) doesn't; libtorrent
+    /// then assumes it was sent when the data was downloaded.
+    seen_downloading: bool,
+}
+
+impl AnnounceEvents {
+    fn observe(&mut self, stats: &TrackerCommsStats) {
+        if !matches!(stats.torrent_state, TrackerCommsStatsState::Live) {
+            return;
+        }
+        if !stats.is_completed() {
+            self.seen_downloading = true;
+        } else if !self.seen_downloading {
+            self.complete_sent = true;
+        }
+    }
+
+    fn completed_due(&self, stats: &TrackerCommsStats) -> bool {
+        !self.complete_sent
+            && matches!(stats.torrent_state, TrackerCommsStatsState::Live)
+            && stats.is_completed()
+    }
+
+    /// The event for the next announce.
+    fn next(&mut self, stats: &TrackerCommsStats) -> AnnounceEvent {
+        self.observe(stats);
+        if matches!(stats.torrent_state, TrackerCommsStatsState::Paused) {
+            AnnounceEvent::Stopped
+        } else if !self.started_sent {
+            AnnounceEvent::Started
+        } else if self.completed_due(stats) {
+            AnnounceEvent::Completed
+        } else {
+            AnnounceEvent::None
+        }
+    }
+
+    /// The tracker answered an announce with this event.
+    fn sent(&mut self, event: AnnounceEvent) {
+        match event {
+            AnnounceEvent::Started => self.started_sent = true,
+            AnnounceEvent::Completed => self.complete_sent = true,
+            AnnounceEvent::None | AnnounceEvent::Stopped => {}
+        }
+    }
+}
+
+/// qbt-rs: how often a downloading torrent is checked for "finished" between announces, so
+/// "completed" goes out right away (libtorrent announces when a torrent finishes).
+const COMPLETED_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 impl TorrentStatsProvider for () {
     fn get(&self) -> TrackerCommsStats {
@@ -228,7 +344,10 @@ impl TrackerComms {
         for t in &trackers {
             statuses.register(t);
         }
-        let trackers = trackers.into_iter().filter_map(SupportedTracker::from_url).collect::<Vec<_>>();
+        let trackers = trackers
+            .into_iter()
+            .filter_map(SupportedTracker::from_url)
+            .collect::<Vec<_>>();
         if trackers.is_empty() {
             debug!(?info_hash, "trackers list is empty");
             return None;
@@ -315,6 +434,20 @@ impl TrackerComms {
         }
     }
 
+    /// qbt-rs: wait until the torrent finishes downloading ("completed" is due). Never returns
+    /// once it was sent or isn't going to be (the torrent was complete when it started).
+    async fn wait_completed(&self, events: &mut AnnounceEvents) {
+        while !events.complete_sent {
+            tokio::time::sleep(COMPLETED_POLL_INTERVAL).await;
+            let stats = self.stats.get();
+            events.observe(&stats);
+            if events.completed_due(&stats) {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    }
+
     /// qbt-rs: wait for a reannounce meant for this tracker (or its removal).
     async fn wait_reannounce(&self, url: &Url, rx: &mut tokio::sync::watch::Receiver<u64>) {
         loop {
@@ -330,7 +463,7 @@ impl TrackerComms {
     async fn task_single_tracker_monitor_http(&self, tracker_url: Url) -> anyhow::Result<()> {
         trace!(url=%tracker_url, "starting monitor");
         let _running = self.statuses.running(Some(&tracker_url));
-        let mut event = Some(tracker_comms_http::TrackerRequestEvent::Started);
+        let mut events = AnnounceEvents::default();
 
         loop {
             // qbt-rs: removed while running.
@@ -338,7 +471,8 @@ impl TrackerComms {
                 return Ok(());
             }
             let mut reannounce = self.statuses.reannounce_signal();
-            let request = (|| self.tracker_one_request_http(&tracker_url, event))
+            let event = events.next(&self.stats.get());
+            let request = (|| self.tracker_one_request_http(&tracker_url, event.http()))
                 .retry(
                     ExponentialBuilder::new()
                         .without_max_times()
@@ -352,15 +486,14 @@ impl TrackerComms {
                     self.statuses.update(&tracker_url, |s| {
                         s.next_announce = Some(std::time::Instant::now() + retry_in)
                     });
-                })
-                ;
+                });
             let interval = tokio::select! {
                 r = request => r.context("this shouldn't fail")?,
                 // qbt-rs: forced reannounce while backing off after errors: try again now.
                 _ = self.wait_reannounce(&tracker_url, &mut reannounce) => continue,
             };
 
-            event = None;
+            events.sent(event);
             let interval = self.force_tracker_interval.unwrap_or(interval);
             self.statuses.update(&tracker_url, |s| {
                 s.next_announce = Some(std::time::Instant::now() + interval)
@@ -370,6 +503,7 @@ impl TrackerComms {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 _ = self.wait_reannounce(&tracker_url, &mut reannounce) => debug!("forced reannounce"),
+                _ = self.wait_completed(&mut events) => debug!("finished, announcing completed"),
             }
         }
     }
@@ -381,7 +515,9 @@ impl TrackerComms {
     ) -> anyhow::Result<Duration> {
         self.statuses
             .update(tracker_url, |s| s.state = TrackerStatusState::Updating);
-        let result = self.tracker_one_request_http_inner(tracker_url, event).await;
+        let result = self
+            .tracker_one_request_http_inner(tracker_url, event)
+            .await;
         if let Err(e) = &result {
             self.statuses.update(tracker_url, |s| {
                 s.state = error_state(e);
@@ -402,7 +538,7 @@ impl TrackerComms {
             peer_id: &self.peer_id,
             port: self.announce_port,
             uploaded: stats.uploaded_bytes,
-            downloaded: stats.downloaded_bytes,
+            downloaded: stats.fetched_bytes,
             left: stats.get_left_to_download_bytes(),
             compact: true,
             no_peer_id: false,
@@ -421,7 +557,8 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response = http_tracker_get(&self.reqwest_client, url).send().await?;
+        let response: reqwest::Response =
+            http_tracker_get(&self.reqwest_client, url).send().await?;
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
@@ -453,9 +590,7 @@ impl TrackerComms {
         for peer in peers {
             self.tx.send(peer).await?;
         }
-        Ok(Duration::from_secs(
-            response.min_interval.unwrap_or(response.interval),
-        ))
+        Ok(announce_interval(response.interval, response.min_interval))
     }
 
     /// qbt-rs: scrape (BEP 48) at most every SCRAPE_INTERVAL, for the "times downloaded" count.
@@ -516,12 +651,14 @@ impl TrackerComms {
         let mut prev_addrs: Option<UdpTrackerResolveResult> = None;
         let mut reannounce = self.statuses.reannounce_signal();
         let _running = self.statuses.running(Some(&url));
+        let mut events = AnnounceEvents::default();
         loop {
             if let Some(i) = sleep_interval {
                 trace!(interval=?sleep_interval, "sleeping");
                 tokio::select! {
                     _ = tokio::time::sleep(i) => {}
                     _ = self.wait_reannounce(&url, &mut reannounce) => debug!("forced reannounce"),
+                    _ = self.wait_completed(&mut events) => debug!("finished, announcing completed"),
                 }
             }
             reannounce.mark_unchanged();
@@ -550,16 +687,18 @@ impl TrackerComms {
             prev_addrs = Some(addrs);
             self.statuses
                 .update(&url, |s| s.state = TrackerStatusState::Updating);
+            let event = events.next(&self.stats.get());
 
             match addrs {
                 UdpTrackerResolveResult::One(addr) => {
                     match self
-                        .tracker_one_request_udp(&url, addr, &client)
+                        .tracker_one_request_udp(&url, addr, &client, event)
                         .instrument(trace_span!("udp request", ?addr))
                         .await
                     {
                         Ok(sleep) => {
-                            sleep_interval = Some(sleep);
+                            events.sent(event);
+                            sleep_interval = Some(self.force_tracker_interval.unwrap_or(sleep));
                             self.maybe_scrape_udp(&url, addr, &client).await;
                         }
                         Err(_) => {
@@ -569,9 +708,9 @@ impl TrackerComms {
                 }
                 UdpTrackerResolveResult::Two(v4, v6) => {
                     let (r4, r6) = tokio::join!(
-                        self.tracker_one_request_udp(&url, v4.into(), &client)
+                        self.tracker_one_request_udp(&url, v4.into(), &client, event)
                             .instrument(trace_span!("udp request", addr=?v4)),
-                        self.tracker_one_request_udp(&url, v6.into(), &client)
+                        self.tracker_one_request_udp(&url, v6.into(), &client, event)
                             .instrument(trace_span!("udp request", addr=?v6))
                     );
                     let worked = match (&r4, &r6) {
@@ -586,6 +725,10 @@ impl TrackerComms {
                             .unwrap_or(Duration::from_secs(60)),
                     );
                     if let Some(addr) = worked {
+                        events.sent(event);
+                        if let Some(forced) = self.force_tracker_interval {
+                            sleep_interval = Some(forced);
+                        }
                         self.maybe_scrape_udp(&url, addr, &client).await;
                     }
                 }
@@ -625,6 +768,7 @@ impl TrackerComms {
         url: &Url,
         addr: SocketAddr,
         client: &UdpTrackerClient,
+        event: AnnounceEvent,
     ) -> anyhow::Result<Duration> {
         use tracker_comms_udp::*;
 
@@ -632,21 +776,10 @@ impl TrackerComms {
         let request = AnnounceFields {
             info_hash: self.info_hash,
             peer_id: self.peer_id,
-            downloaded: stats.downloaded_bytes,
+            downloaded: stats.fetched_bytes,
             left: stats.get_left_to_download_bytes(),
             uploaded: stats.uploaded_bytes,
-            event: match stats.torrent_state {
-                TrackerCommsStatsState::None => EVENT_NONE,
-                TrackerCommsStatsState::Initializing => EVENT_STARTED,
-                TrackerCommsStatsState::Paused => EVENT_STOPPED,
-                TrackerCommsStatsState::Live => {
-                    if stats.is_completed() {
-                        EVENT_COMPLETED
-                    } else {
-                        EVENT_STARTED
-                    }
-                }
-            },
+            event: event.udp(),
             key: self.key,
             port: self.announce_port,
         };
@@ -665,9 +798,7 @@ impl TrackerComms {
                 for addr in response.addrs {
                     self.tx.send(addr).await.context("rx closed")?;
                 }
-                let sleep = response.interval.max(5);
-                let sleep = Duration::from_secs(sleep as u64);
-                Ok(sleep)
+                Ok(announce_interval(response.interval.into(), None))
             }
             Err(e) => {
                 debug!(?addr, "error reading announce response: {e:#}");
@@ -692,5 +823,106 @@ mod http_timeout_tests {
             .build()
             .unwrap();
         assert_eq!(request.timeout(), Some(&HTTP_TRACKER_TIMEOUT));
+    }
+}
+
+#[cfg(test)]
+mod announce_interval_tests {
+    use super::*;
+
+    #[test]
+    fn interval_wins_over_min_interval() {
+        // Upstream issue #730: interval 1800, min interval 300 used to announce every 5 minutes.
+        assert_eq!(
+            announce_interval(1800, Some(300)),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(announce_interval(1800, None), Duration::from_secs(1800));
+        // min interval is a lower bound.
+        assert_eq!(announce_interval(600, Some(900)), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn interval_is_kept_in_bounds() {
+        // A tracker answering 0 must not make us announce in a tight loop.
+        assert_eq!(announce_interval(0, None), MIN_ANNOUNCE_INTERVAL);
+        assert_eq!(announce_interval(5, Some(1)), MIN_ANNOUNCE_INTERVAL);
+        assert_eq!(announce_interval(u64::MAX, None), MAX_ANNOUNCE_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod announce_event_tests {
+    use super::*;
+
+    fn stats(state: TrackerCommsStatsState, have: u64) -> TrackerCommsStats {
+        TrackerCommsStats {
+            downloaded_bytes: have,
+            total_bytes: 100,
+            torrent_state: state,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn started_once_then_completed_once_when_the_download_finishes() {
+        use TrackerCommsStatsState::*;
+        let mut e = AnnounceEvents::default();
+        let ev = e.next(&stats(Live, 10));
+        assert_eq!(ev, AnnounceEvent::Started);
+        // Not answered: the retry is "started" again.
+        assert_eq!(e.next(&stats(Live, 10)), AnnounceEvent::Started);
+        e.sent(AnnounceEvent::Started);
+        assert_eq!(e.next(&stats(Live, 50)), AnnounceEvent::None);
+        assert!(!e.completed_due(&stats(Live, 99)));
+        assert!(e.completed_due(&stats(Live, 100)));
+        let ev = e.next(&stats(Live, 100));
+        assert_eq!(ev, AnnounceEvent::Completed);
+        e.sent(ev);
+        // Seeding: regular announces have no event.
+        assert_eq!(e.next(&stats(Live, 100)), AnnounceEvent::None);
+        assert!(!e.completed_due(&stats(Live, 100)));
+    }
+
+    #[test]
+    fn no_completed_for_a_torrent_that_was_complete_when_it_started() {
+        use TrackerCommsStatsState::*;
+        // Added as a seed.
+        let mut e = AnnounceEvents::default();
+        let ev = e.next(&stats(Live, 100));
+        assert_eq!(ev, AnnounceEvent::Started);
+        e.sent(ev);
+        assert_eq!(e.next(&stats(Live, 100)), AnnounceEvent::None);
+        assert!(e.complete_sent, "nothing left to wait for");
+
+        // First announce while checking (part of the data checked so far), then the check ends
+        // with everything there.
+        let mut e = AnnounceEvents::default();
+        let ev = e.next(&stats(Initializing, 30));
+        assert_eq!(ev, AnnounceEvent::Started);
+        e.sent(ev);
+        e.observe(&stats(Initializing, 60));
+        e.observe(&stats(Live, 100));
+        assert!(!e.completed_due(&stats(Live, 100)));
+        assert_eq!(e.next(&stats(Live, 100)), AnnounceEvent::None);
+    }
+
+    #[test]
+    fn events_on_the_wire() {
+        assert_eq!(AnnounceEvent::None.udp(), tracker_comms_udp::EVENT_NONE);
+        assert_eq!(
+            AnnounceEvent::Completed.udp(),
+            tracker_comms_udp::EVENT_COMPLETED
+        );
+        assert!(AnnounceEvent::None.http().is_none());
+        assert!(matches!(
+            AnnounceEvent::Completed.http(),
+            Some(tracker_comms_http::TrackerRequestEvent::Completed)
+        ));
+        let mut e = AnnounceEvents::default();
+        assert_eq!(
+            e.next(&stats(TrackerCommsStatsState::Paused, 10)),
+            AnnounceEvent::Stopped
+        );
     }
 }

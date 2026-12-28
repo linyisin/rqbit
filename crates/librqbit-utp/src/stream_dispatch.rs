@@ -1,3 +1,4 @@
+// Modified by qbt-rs, 2026-12-28: clippy cleanup (collapsed nested ifs, struct initializer).
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-26: the remote's one-way delay
 // measurements go to the congestion controller, and the echoed timestamp difference is measured
 // when a packet arrives (BEP 29) instead of when the reply is sent.
@@ -342,14 +343,15 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
 
     /// Create a stub header for a new outgoing message.
     pub(crate) fn outgoing_header(&self) -> UtpHeader {
-        let mut header = UtpHeader::default();
-        header.connection_id = self.conn_id_send;
-        header.timestamp_microseconds = self.timestamp_microseconds();
-        header.timestamp_difference_microseconds = self.reply_micro;
-        header.seq_nr = self.seq_nr;
-        header.ack_nr = self.last_consumed_remote_seq_nr;
-        header.wnd_size = self.rx_window();
-        header
+        UtpHeader {
+            connection_id: self.conn_id_send,
+            timestamp_microseconds: self.timestamp_microseconds(),
+            timestamp_difference_microseconds: self.reply_micro,
+            seq_nr: self.seq_nr,
+            ack_nr: self.last_consumed_remote_seq_nr,
+            wnd_size: self.rx_window(),
+            ..Default::default()
+        }
     }
 
     // TODO: implement this better
@@ -551,15 +553,15 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
             }
 
             // Retransmit FIN if needed.
-            if let Some(our_fin) = self.state.our_fin_if_unacked() {
-                if rec.high_rxt == our_fin - 1 {
-                    // Rewind last_sent_seq_nr to re-send FIN
-                    self.last_sent_seq_nr = our_fin - 1;
-                    rec.high_rxt = our_fin;
-                    rec.increment_total_transmitted_segments();
-                    // No reason to do anything further.
-                    return Ok(());
-                }
+            if let Some(our_fin) = self.state.our_fin_if_unacked()
+                && rec.high_rxt == our_fin - 1
+            {
+                // Rewind last_sent_seq_nr to re-send FIN
+                self.last_sent_seq_nr = our_fin - 1;
+                rec.high_rxt = our_fin;
+                rec.increment_total_transmitted_segments();
+                // No reason to do anything further.
+                return Ok(());
             }
         }
 
@@ -1754,7 +1756,8 @@ impl<T: Transport, E: UtpEnvironment> UtpStreamStarter<T, E> {
                 },
             },
             last_remote_timestamp,
-            reply_micro: ((now - socket.created).as_micros() as u32).wrapping_sub(last_remote_timestamp),
+            reply_micro: ((now - socket.created).as_micros() as u32)
+                .wrapping_sub(last_remote_timestamp),
             last_remote_window: remote_window,
             seq_nr,
             last_sent_seq_nr,

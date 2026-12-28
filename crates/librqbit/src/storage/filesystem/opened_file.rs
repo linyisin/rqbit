@@ -1,6 +1,8 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: OpenedFile::path() and
 // rename_to() (files are renamed on disk for the ".!qB" extension and the ".unwanted" folder);
 // skip_marking_sparse() on Windows for preallocated files.
+// 2026-12-29: a file can be pending (new_pending(), ensure_created()): it isn't created until
+// something is written to it, so files the user didn't select are never created.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -139,6 +141,8 @@ fn pwrite_all_unvectored(
 struct OpenedFileLocked {
     path: PathBuf,
     fd: Option<File>,
+    /// qbt-rs: not created yet; `path` is where it will be.
+    pending: bool,
     #[cfg(windows)]
     tried_marking_sparse: bool,
 }
@@ -168,9 +172,61 @@ impl OpenedFile {
             file: RwLock::new(OpenedFileLocked {
                 path,
                 fd: Some(f),
+                pending: false,
                 #[cfg(windows)]
                 tried_marking_sparse: false,
             }),
+        }
+    }
+
+    /// qbt-rs: a file that isn't on disk yet; ensure_created() creates it at `path`.
+    pub fn new_pending(path: PathBuf) -> Self {
+        Self {
+            file: RwLock::new(OpenedFileLocked {
+                path,
+                fd: None,
+                pending: true,
+                #[cfg(windows)]
+                tried_marking_sparse: false,
+            }),
+        }
+    }
+
+    /// qbt-rs: whether the file is not created yet.
+    pub fn is_pending(&self) -> bool {
+        self.file.read().pending
+    }
+
+    /// qbt-rs: create a pending file (and its folder). Does nothing for other files.
+    pub fn ensure_created(&self) -> anyhow::Result<()> {
+        if !self.file.read().pending {
+            return Ok(());
+        }
+        let mut g = self.file.write();
+        if !g.pending {
+            return Ok(());
+        }
+        if let Some(parent) = g.path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("error creating {parent:?}"))?;
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&g.path)
+            .with_context(|| format!("error creating {:?}", g.path))?;
+        g.fd = Some(f);
+        g.pending = false;
+        Ok(())
+    }
+
+    /// qbt-rs: close the file and make it pending again (it was removed from disk).
+    pub fn make_pending(&self) {
+        let mut g = self.file.write();
+        if g.fd.take().is_some() {
+            g.pending = true;
         }
     }
 
@@ -180,11 +236,11 @@ impl OpenedFile {
         }
     }
 
-    /// qbt-rs: where the file is on disk; None for a dummy (padding file, or one whose file
-    /// was handed over with take_clone()).
+    /// qbt-rs: where the file is on disk (or will be, if it's pending); None for a dummy
+    /// (padding file, or one whose file was handed over with take_clone()).
     pub fn path(&self) -> Option<PathBuf> {
         let g = self.file.read();
-        g.fd.as_ref().map(|_| g.path.clone())
+        (g.fd.is_some() || g.pending).then(|| g.path.clone())
     }
 
     /// qbt-rs: move the file to `target` (creating its folder) and keep using it there.
@@ -195,6 +251,10 @@ impl OpenedFile {
     /// std opens files with FILE_SHARE_DELETE. Reads and writes wait for the rename.
     pub fn rename_to(&self, target: PathBuf) -> anyhow::Result<Option<PathBuf>> {
         let mut g = self.file.write();
+        if g.pending && g.path != target {
+            // Not on disk: only where it will be created changes.
+            return Ok(Some(std::mem::replace(&mut g.path, target)));
+        }
         if g.fd.is_none() || g.path == target {
             return Ok(None);
         }

@@ -65,6 +65,7 @@ mod connection_limit;
 mod create_torrent_file;
 mod dht_utils;
 mod error;
+pub mod external_ip;
 mod fast_extension;
 pub mod file_info;
 mod file_ops;
@@ -77,15 +78,12 @@ pub mod http_api_types;
 mod ip_ranges;
 pub mod limits;
 mod listen;
-mod natpmp;
 mod merge_streams;
 pub mod mse;
-pub mod web_seed;
+mod natpmp;
 mod peer_connection;
 mod peer_info_reader;
 pub mod peer_source;
-pub mod external_ip;
-pub mod torrent_creator;
 mod piece_picker;
 mod piece_tracker;
 mod read_buf;
@@ -93,6 +91,8 @@ mod session;
 mod session_persistence;
 pub mod session_stats;
 pub mod spawn_utils;
+pub mod torrent_creator;
+pub mod web_seed;
 
 pub mod storage;
 mod stream_connect;
@@ -116,10 +116,9 @@ pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use peer_connection::PeerConnectionOptions;
 pub use session::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, BlockedPeer, BlockedPeerKind, ContentLayout, DhtSessionConfig,
-    ExcludedFileNames,
-    ListOnlyResponse,
-    SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, BlockedPeer, BlockedPeerKind, ContentLayout,
+    DhtSessionConfig, ExcludedFileNames, ListOnlyResponse, SUPPORTED_SCHEMES, Session,
+    SessionOptions, SessionPersistenceConfig,
 };
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::{

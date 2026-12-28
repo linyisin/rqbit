@@ -68,7 +68,9 @@ pub struct PieceAvailability {
 
 impl PieceAvailability {
     pub fn new(pieces: usize) -> Self {
-        Self { counts: (0..pieces).map(|_| AtomicU32::new(0)).collect() }
+        Self {
+            counts: (0..pieces).map(|_| AtomicU32::new(0)).collect(),
+        }
     }
 
     /// A peer with this bitfield appeared (or its bitfield was set).
@@ -87,7 +89,12 @@ impl PieceAvailability {
                 // Never wrap below zero, even if a transition was missed.
                 let mut current = c.load(Ordering::Relaxed);
                 while current > 0 {
-                    match c.compare_exchange_weak(current, current - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                    match c.compare_exchange_weak(
+                        current,
+                        current - 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
                         Ok(_) => break,
                         Err(v) => current = v,
                     }
@@ -104,11 +111,17 @@ impl PieceAvailability {
     }
 
     pub fn get(&self, piece: usize) -> u32 {
-        self.counts.get(piece).map(|c| c.load(Ordering::Relaxed)).unwrap_or(0)
+        self.counts
+            .get(piece)
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     pub fn snapshot(&self) -> Vec<u32> {
-        self.counts.iter().map(|c| c.load(Ordering::Relaxed)).collect()
+        self.counts
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect()
     }
 }
 
@@ -119,7 +132,10 @@ pub fn distributed_copies(availability: &[u32], have: impl Fn(usize) -> bool) ->
     if availability.is_empty() {
         return 1.0;
     }
-    let counts = availability.iter().enumerate().map(|(i, &c)| u64::from(c) + u64::from(have(i)));
+    let counts = availability
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| u64::from(c) + u64::from(have(i)));
     let min = counts.clone().min().unwrap_or(0);
     let above = counts.filter(|&c| c > min).count();
     // libtorrent keeps the fraction in thousandths.
@@ -138,7 +154,10 @@ pub fn piece_priorities(
 ) -> Vec<u8> {
     let mut out = vec![0u8; total_pieces];
     for (index, file) in file_infos.iter().enumerate() {
-        let priority = file_priorities.and_then(|p| p.get(index)).copied().unwrap_or(DEFAULT_PRIORITY);
+        let priority = file_priorities
+            .and_then(|p| p.get(index))
+            .copied()
+            .unwrap_or(DEFAULT_PRIORITY);
         if priority == 0 || file.attrs.padding {
             continue;
         }
@@ -150,7 +169,8 @@ pub fn piece_priorities(
         if first_last && !range.is_empty() && piece_length > 0 {
             // qBittorrent: "worst case: AVI index = 1% of total file size (at the end of the file)".
             // ceil(1% of the file / piece length), at least one piece.
-            let n = usize::try_from(file.len.div_ceil(piece_length.saturating_mul(100)).max(1)).unwrap_or(usize::MAX);
+            let n = usize::try_from(file.len.div_ceil(piece_length.saturating_mul(100)).max(1))
+                .unwrap_or(usize::MAX);
             let n = n.min(range.len());
             for p in range.clone().take(n).chain(range.clone().rev().take(n)) {
                 out[p] = TOP_PRIORITY;
@@ -178,9 +198,22 @@ fn mix(mut x: u64) -> u64 {
 }
 
 /// Pick one of `candidates` (queued pieces the peer has).
-pub fn pick(candidates: impl Iterator<Item = ValidPieceIndex>, opts: &PickOptions<'_>) -> Option<ValidPieceIndex> {
-    let priority = |p: ValidPieceIndex| opts.priorities.get(p.get_usize()).copied().unwrap_or(DEFAULT_PRIORITY);
-    let rarity = |p: ValidPieceIndex| (opts.availability.get(p.get_usize()), mix(u64::from(p.get()) ^ opts.seed));
+pub fn pick(
+    candidates: impl Iterator<Item = ValidPieceIndex>,
+    opts: &PickOptions<'_>,
+) -> Option<ValidPieceIndex> {
+    let priority = |p: ValidPieceIndex| {
+        opts.priorities
+            .get(p.get_usize())
+            .copied()
+            .unwrap_or(DEFAULT_PRIORITY)
+    };
+    let rarity = |p: ValidPieceIndex| {
+        (
+            opts.availability.get(p.get_usize()),
+            mix(u64::from(p.get()) ^ opts.seed),
+        )
+    };
     if opts.sequential {
         let mut top: Option<(ValidPieceIndex, (u32, u64))> = None;
         let mut first: Option<ValidPieceIndex> = None;
@@ -273,16 +306,38 @@ mod tests {
             a.add(&bf(&bits));
         }
         let priorities = vec![1, 1, 1, 1, 1, 1];
-        let opts = PickOptions { priorities: &priorities, availability: &a, sequential: false, seed: 1 };
+        let opts = PickOptions {
+            priorities: &priorities,
+            availability: &a,
+            sequential: false,
+            seed: 1,
+        };
         let all = || (0..6).map(|i| idx(&l, i));
         let picked = pick(all(), &opts).unwrap().get();
-        assert!(picked == 2 || picked == 4, "one of the rarest pieces, got {picked}");
+        assert!(
+            picked == 2 || picked == 4,
+            "one of the rarest pieces, got {picked}"
+        );
         // A higher priority beats rarity.
         let priorities = vec![1, 6, 1, 1, 1, 1];
-        let opts = PickOptions { priorities: &priorities, ..opts };
+        let opts = PickOptions {
+            priorities: &priorities,
+            ..opts
+        };
         assert_eq!(pick(all(), &opts).unwrap().get(), 1);
         // Only pieces the peer has are candidates.
-        assert_eq!(pick([0, 3, 5].into_iter().map(|i| idx(&l, i)), &PickOptions { priorities: &[1; 6], ..opts }).unwrap().get(), 3);
+        assert_eq!(
+            pick(
+                [0, 3, 5].into_iter().map(|i| idx(&l, i)),
+                &PickOptions {
+                    priorities: &[1; 6],
+                    ..opts
+                }
+            )
+            .unwrap()
+            .get(),
+            3
+        );
     }
 
     #[test]
@@ -292,11 +347,19 @@ mod tests {
         let priorities = vec![1; 64];
         let picks: std::collections::HashSet<u32> = (0..20)
             .map(|seed| {
-                let opts = PickOptions { priorities: &priorities, availability: &a, sequential: false, seed };
+                let opts = PickOptions {
+                    priorities: &priorities,
+                    availability: &a,
+                    sequential: false,
+                    seed,
+                };
                 pick((0..64).map(|i| idx(&l, i)), &opts).unwrap().get()
             })
             .collect();
-        assert!(picks.len() > 5, "different torrents start at different pieces: {picks:?}");
+        assert!(
+            picks.len() > 5,
+            "different torrents start at different pieces: {picks:?}"
+        );
     }
 
     #[test]
@@ -304,15 +367,26 @@ mod tests {
         let l = lengths(8);
         let a = PieceAvailability::new(8);
         let priorities = vec![1, 1, 6, 1, 1, 1, 1, 1];
-        let opts = PickOptions { priorities: &priorities, availability: &a, sequential: true, seed: 3 };
+        let opts = PickOptions {
+            priorities: &priorities,
+            availability: &a,
+            sequential: true,
+            seed: 3,
+        };
         let from = |s: u32| (s..8).map(|i| idx(&l, i));
         // Priority 6 does not change the order in sequential mode (like libtorrent).
         assert_eq!(pick(from(1), &opts).unwrap().get(), 1);
         let mut top = priorities.clone();
         top[7] = TOP_PRIORITY;
-        let opts = PickOptions { priorities: &top, ..opts };
+        let opts = PickOptions {
+            priorities: &top,
+            ..opts
+        };
         assert_eq!(pick(from(1), &opts).unwrap().get(), 7, "top priority first");
-        assert_eq!(pick(from(1).filter(|p| p.get() != 7), &opts).unwrap().get(), 1);
+        assert_eq!(
+            pick(from(1).filter(|p| p.get() != 7), &opts).unwrap().get(),
+            1
+        );
         assert!(pick(std::iter::empty(), &opts).is_none());
     }
 
@@ -330,6 +404,9 @@ mod tests {
         assert!(p[10..990].iter().all(|&v| v == DEFAULT_PRIORITY));
         // Without the option: plain file priorities; a shared piece takes the higher one.
         let shared = [file(0, 3, 40000), file(2, 5, 40000)];
-        assert_eq!(piece_priorities(&shared, Some(&[1, 6]), false, 5, 16384), vec![1, 1, 6, 6, 6]);
+        assert_eq!(
+            piece_priorities(&shared, Some(&[1, 6]), false, 5, 16384),
+            vec![1, 1, 6, 6, 6]
+        );
     }
 }

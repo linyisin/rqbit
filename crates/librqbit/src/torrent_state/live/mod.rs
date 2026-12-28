@@ -42,6 +42,10 @@
 //     send_redundant_have); a peer's requester wakes up when the peer announces a piece.
 //   - 2026-12-25: a file that completes is renamed as DiskOptions says (drops the ".!qB"
 //     extension).
+//   - 2026-12-28: pause() flushes the have bitfield (.bitv), so pieces verified since the last
+//     periodic flush survive Session::stop (upstream #735); flush_bitv().
+//   - 2026-12-28: a choke from a peer without the Fast extension rejects our requests (upstream
+//     #797, libtorrent's bt_peer_connection::on_choke).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -305,7 +309,8 @@ impl TorrentStateLive {
 
         // qbt-rs: configurable through ManagedTorrent::set_file_priorities(); this is the default
         // order (by filename), the caller re-applies stored priorities right after creation.
-        let file_priorities = crate::file_info::file_download_order(&paused.metadata.file_infos, None);
+        let file_priorities =
+            crate::file_info::file_download_order(&paused.metadata.file_infos, None);
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -324,7 +329,9 @@ impl TorrentStateLive {
                 stats: Default::default(),
                 states: Default::default(),
                 live_outgoing_peers: Default::default(),
-                availability: crate::piece_picker::PieceAvailability::new(lengths.total_pieces() as usize),
+                availability: crate::piece_picker::PieceAvailability::new(
+                    lengths.total_pieces() as usize
+                ),
             },
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
@@ -347,9 +354,15 @@ impl TorrentStateLive {
                 ..Default::default()
             },
             lengths,
-            peer_limit: crate::connection_limit::ConnectionLimit::new(paused.shared.options.peer_limit.or_else(|| {
-                paused.shared.session.upgrade().map_or(Some(128), |s| *s.torrent_connections.read())
-            })),
+            peer_limit: crate::connection_limit::ConnectionLimit::new(
+                paused.shared.options.peer_limit.or_else(|| {
+                    paused
+                        .shared
+                        .session
+                        .upgrade()
+                        .map_or(Some(128), |s| *s.torrent_connections.read())
+                }),
+            ),
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
             finished_notify: Notify::new(),
@@ -439,9 +452,15 @@ impl TorrentStateLive {
         use dashmap::mapref::entry::Entry;
         let (tx, rx) = unbounded_channel();
         // qbt-rs: the torrent's and the session's connection limits.
-        let global = self.shared.session.upgrade().and_then(|s| s.global_connections.try_acquire());
+        let global = self
+            .shared
+            .session
+            .upgrade()
+            .and_then(|s| s.global_connections.try_acquire());
         let permit = match (self.peer_limit.try_acquire(), global) {
-            (Some(torrent), Some(global)) => crate::connection_limit::PeerPermit::new(torrent, global),
+            (Some(torrent), Some(global)) => {
+                crate::connection_limit::PeerPermit::new(torrent, global)
+            }
             _ => {
                 debug!("limit of live peers reached, dropping incoming peer");
                 self.peers.with_peer(checked_peer.addr, |p| {
@@ -522,7 +541,10 @@ impl TorrentStateLive {
                 .peers
                 .with_live(addr, |l| {
                     let allowed = l.am_unchoked
-                        || l.ext.accept_fast.iter().any(|(p, _)| *p == ci.piece_index.get());
+                        || l.ext
+                            .accept_fast
+                            .iter()
+                            .any(|(p, _)| *p == ci.piece_index.get());
                     (allowed, l.supports_fast)
                 })
                 .unwrap_or((false, false));
@@ -762,7 +784,9 @@ impl TorrentStateLive {
             }
 
             let torrent_permit = state.peer_limit.acquire().await?;
-            let Some(session) = state.shared.session.upgrade() else { return Ok(()) };
+            let Some(session) = state.shared.session.upgrade() else {
+                return Ok(());
+            };
             let global_permit = session.global_connections.acquire().await?;
             drop(session);
             let permit = crate::connection_limit::PeerPermit::new(torrent_permit, global_permit);
@@ -875,7 +899,12 @@ impl TorrentStateLive {
             .lock_read("per_peer_stats_snapshot")
             .get_chunks()
             .ok()
-            .and_then(|c| c.get_have_pieces().as_slice().get(..total).map(|s| s.to_bitvec().into_boxed_bitslice()));
+            .and_then(|c| {
+                c.get_have_pieces()
+                    .as_slice()
+                    .get(..total)
+                    .map(|s| s.to_bitvec().into_boxed_bitslice())
+            });
         PeerStatsSnapshot {
             peers: self
                 .peers
@@ -919,6 +948,13 @@ impl TorrentStateLive {
         self.finished_notify.notified().await;
     }
 
+    /// qbt-rs: queue a write of the have bitfield (.bitv) now, e.g. before the computer is shut
+    /// down (Session::flush_bitfields).
+    pub(crate) fn flush_bitv(&self) {
+        self.lock_write("flush_bitv")
+            .try_flush_bitv(&self.shared, false);
+    }
+
     pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
         self.cancellation_token.cancel();
 
@@ -926,6 +962,10 @@ impl TorrentStateLive {
 
         // It should be impossible to make a fatal error after pausing.
         g.fatal_errors_tx.take();
+
+        // qbt-rs (upstream #735): save the pieces verified since the last periodic flush, or
+        // they would be downloaded again after a restart (Session::stop only pauses).
+        g.try_flush_bitv(&self.shared, false);
 
         let piece_tracker = g
             .pieces
@@ -959,8 +999,14 @@ impl TorrentStateLive {
     /// qbt-rs: how the next pieces are picked: file priorities (index = file index, `None` =
     /// all normal), sequential download and "first and last pieces first". Pieces already in
     /// flight are not affected.
-    pub(crate) fn set_piece_picking(&self, file_priorities: Option<&[u8]>, sequential: bool, first_last: bool) {
-        let order = crate::file_info::file_download_order(&self.metadata.file_infos, file_priorities);
+    pub(crate) fn set_piece_picking(
+        &self,
+        file_priorities: Option<&[u8]>,
+        sequential: bool,
+        first_last: bool,
+    ) {
+        let order =
+            crate::file_info::file_download_order(&self.metadata.file_infos, file_priorities);
         let priorities = crate::piece_picker::piece_priorities(
             &self.metadata.file_infos,
             file_priorities,
@@ -1017,7 +1063,11 @@ impl TorrentStateLive {
             .peers
             .states
             .iter()
-            .filter(|e| e.value().get_live().is_some_and(|l| l.ext.superseed.is_some()))
+            .filter(|e| {
+                e.value()
+                    .get_live()
+                    .is_some_and(|l| l.ext.superseed.is_some())
+            })
             .map(|e| *e.key())
             .collect();
         for addr in addrs {
@@ -1058,7 +1108,12 @@ impl TorrentStateLive {
         if !lan && is_local_network(addr.ip()) {
             return false;
         }
-        if !utp && self.peers.with_live(addr, |l| matches!(l.connection_kind, ConnectionKind::Utp)).unwrap_or(false) {
+        if !utp
+            && self
+                .peers
+                .with_live(addr, |l| matches!(l.connection_kind, ConnectionKind::Utp))
+                .unwrap_or(false)
+        {
             return false;
         }
         true
@@ -1072,7 +1127,10 @@ impl TorrentStateLive {
     /// qbt-rs: peer exchange isn't turned off for the session, nor for this torrent.
     pub(crate) fn pex_enabled_for_session(&self) -> bool {
         self.shared.session.upgrade().is_none_or(|s| !s.disable_pex)
-            && !self.shared.peer_sources.is_disabled(crate::peer_source::FROM_PEX)
+            && !self
+                .shared
+                .peer_sources
+                .is_disabled(crate::peer_source::FROM_PEX)
     }
 
     /// qbt-rs: super seeding is on and we are a seed (libtorrent turns it off otherwise).
@@ -1105,7 +1163,11 @@ impl TorrentStateLive {
             if peer_has.get(piece as usize).is_some_and(|b| *b) {
                 continue;
             }
-            let avail = if superseeded.contains(&piece) { 999 } else { avail };
+            let avail = if superseeded.contains(&piece) {
+                999
+            } else {
+                avail
+            };
             if avail < min {
                 min = avail;
                 best.clear();
@@ -1131,23 +1193,30 @@ impl TorrentStateLive {
             return;
         };
         let new = self.pick_super_seed_piece(&bitfield);
-        self.peers.with_live_mut(addr, "offer_super_seed_piece", |live| {
-            let Some(slots) = live.ext.superseed.as_mut() else { return };
-            if let Some(replace) = replace {
-                // Move the piece being replaced to the tail (libtorrent's superseed_piece).
-                if slots[0] == Some(replace) {
-                    slots.swap(0, 1);
+        self.peers
+            .with_live_mut(addr, "offer_super_seed_piece", |live| {
+                let Some(slots) = live.ext.superseed.as_mut() else {
+                    return;
+                };
+                if let Some(replace) = replace {
+                    // Move the piece being replaced to the tail (libtorrent's superseed_piece).
+                    if slots[0] == Some(replace) {
+                        slots.swap(0, 1);
+                    }
+                    if slots[1] == Some(replace) {
+                        slots[1] = None;
+                    }
                 }
-                if slots[1] == Some(replace) {
-                    slots[1] = None;
+                let Some(new) = new else { return };
+                if live
+                    .tx
+                    .send(WriterRequest::Message(Message::Have(new)))
+                    .is_ok()
+                {
+                    slots[1] = slots[0];
+                    slots[0] = Some(new);
                 }
-            }
-            let Some(new) = new else { return };
-            if live.tx.send(WriterRequest::Message(Message::Have(new))).is_ok() {
-                slots[1] = slots[0];
-                slots[0] = Some(new);
-            }
-        });
+            });
     }
 
     /// Makes sure a peer we super seed to has two pieces to download.
@@ -1180,7 +1249,8 @@ impl TorrentStateLive {
                 e.value().get_live().is_some_and(|l| {
                     l.ext.superseed.is_some()
                         && !l.peer_interested
-                        && l.ext.became_uninterested
+                        && l.ext
+                            .became_uninterested
                             .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(10))
                 })
             })
@@ -1200,15 +1270,21 @@ impl TorrentStateLive {
     /// qbt-rs: the pieces `addr` told us it has (tests).
     #[cfg(test)]
     pub(crate) fn peer_pieces(&self, addr: PeerHandle) -> Option<Vec<u32>> {
-        self.peers
-            .with_live(addr, |l| (0u32..).zip(l.bitfield.iter()).filter(|(_, b)| **b).map(|(i, _)| i).collect())
+        self.peers.with_live(addr, |l| {
+            (0u32..)
+                .zip(l.bitfield.iter())
+                .filter(|(_, b)| **b)
+                .map(|(i, _)| i)
+                .collect()
+        })
     }
 
     /// qbt-rs: the pieces of the blocks we have requested from `addr` (tests).
     #[cfg(test)]
     pub(crate) fn inflight_request_pieces(&self, addr: PeerHandle) -> Option<Vec<u32>> {
-        self.peers
-            .with_live(addr, |l| l.inflight_requests().map(|r| r.piece_index.get()).collect())
+        self.peers.with_live(addr, |l| {
+            l.inflight_requests().map(|r| r.piece_index.get()).collect()
+        })
     }
 
     /// qbt-rs: how many peers of this torrent we unchoke (tests).
@@ -1219,12 +1295,19 @@ impl TorrentStateLive {
 
     /// qbt-rs: choke or unchoke a live peer (sends the message when it changes). `new_round`
     /// starts a new byte-counting round for the choker.
-    pub(crate) fn set_choke_state(&self, addr: PeerHandle, state: crate::choker::ChokeState, new_round: bool) {
+    pub(crate) fn set_choke_state(
+        &self,
+        addr: PeerHandle,
+        state: crate::choker::ChokeState,
+        new_round: bool,
+    ) {
         use peer::stats::atomic::conn_flags::{LOCAL_UNCHOKED, OPTIMISTIC};
         let peers = &self.peers;
         peers.with_peer_mut(addr, "set_choke_state", |peer| {
             let counters = peer.stats.counters.clone();
-            let Some(live) = peer.get_live_mut() else { return };
+            let Some(live) = peer.get_live_mut() else {
+                return;
+            };
             if new_round {
                 live.round_fetched = counters.fetched_bytes.load(Ordering::Relaxed);
                 live.round_uploaded = counters.uploaded_bytes.load(Ordering::Relaxed);
@@ -1239,7 +1322,11 @@ impl TorrentStateLive {
             if unchoke == live.am_unchoked {
                 return;
             }
-            let message = if unchoke { Message::Unchoke } else { Message::Choke };
+            let message = if unchoke {
+                Message::Unchoke
+            } else {
+                Message::Choke
+            };
             if live.tx.send(WriterRequest::Message(message)).is_err() {
                 return;
             }
@@ -1258,11 +1345,12 @@ impl TorrentStateLive {
         self.peers.availability.snapshot()
     }
 
-
     /// qbt-rs: the current file download order (file indices). Used by tests.
     #[cfg(test)]
     pub(crate) fn file_download_order(&self) -> Vec<usize> {
-        self.lock_read("file_download_order").file_priorities.clone()
+        self.lock_read("file_download_order")
+            .file_priorities
+            .clone()
     }
 
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
@@ -1524,7 +1612,11 @@ fn write_to_disk(
                     chunk_info.piece_index, inflight.peer
                 );
                 // qbt-rs: redundant block (another peer has the piece now).
-                state.session_stats.counters.wasted_bytes.fetch_add(piece.len() as u64, Ordering::Relaxed);
+                state
+                    .session_stats
+                    .counters
+                    .wasted_bytes
+                    .fetch_add(piece.len() as u64, Ordering::Relaxed);
                 return Ok(());
             }
             None => {
@@ -1532,7 +1624,11 @@ fn write_to_disk(
                     "in-flight piece {} not found. it was probably completed by someone else",
                     chunk_info.piece_index
                 );
-                state.session_stats.counters.wasted_bytes.fetch_add(piece.len() as u64, Ordering::Relaxed);
+                state
+                    .session_stats
+                    .counters
+                    .wasted_bytes
+                    .fetch_add(piece.len() as u64, Ordering::Relaxed);
                 return Ok(());
             }
         };
@@ -1652,11 +1748,10 @@ fn write_to_disk(
                 .get_pieces_mut()?
                 .mark_piece_hash_failed(chunk_info.piece_index);
             // qbt-rs: the whole piece failed the hash check and is wasted.
-            state
-                .session_stats
-                .counters
-                .wasted_bytes
-                .fetch_add(u64::from(state.lengths.piece_length(chunk_info.piece_index)), Ordering::Relaxed);
+            state.session_stats.counters.wasted_bytes.fetch_add(
+                u64::from(state.lengths.piece_length(chunk_info.piece_index)),
+                Ordering::Relaxed,
+            );
             state.new_pieces_notify.notify_waiters();
             anyhow::bail!("i am probably a bogus peer. dying.")
         }
@@ -1695,7 +1790,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     fn on_encrypted(&self, rc4: bool) {
         use peer::stats::atomic::conn_flags;
         self.counters.set_conn_flag(
-            if rc4 { conn_flags::RC4 } else { conn_flags::PLAINTEXT_ENCRYPTED },
+            if rc4 {
+                conn_flags::RC4
+            } else {
+                conn_flags::PLAINTEXT_ENCRYPTED
+            },
             true,
         );
     }
@@ -1713,8 +1812,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     async fn on_received_message(&self, message: Message<'_>) -> anyhow::Result<()> {
         // The first message must be "bitfield", but if it's not sent,
         // assume the bitfield is all zeroes and was sent.
-        if !matches!(&message, Message::Bitfield(..) | Message::HaveAll | Message::HaveNone)
-            && !self.first_message_received.swap(true, Ordering::Relaxed)
+        if !matches!(
+            &message,
+            Message::Bitfield(..) | Message::HaveAll | Message::HaveNone
+        ) && !self.first_message_received.swap(true, Ordering::Relaxed)
         {
             self.on_bitfield_notify.notify_waiters();
             self.state.super_seed_fill(self.addr);
@@ -1728,7 +1829,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::Bitfield(b) => self
                 .on_bitfield(b.clone_to_owned(None))
                 .context("on_bitfield")?,
-            Message::Choke => self.on_i_am_choked(),
+            Message::Choke => self.on_i_am_choked()?,
             Message::Unchoke => self.on_i_am_unchoked(),
             Message::Interested => self.on_peer_interested(),
             Message::Piece(piece) => self
@@ -1781,9 +1882,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::AllowedFast(index) => self.on_allowed_fast(index)?,
             Message::SuggestPiece(index) => {
                 self.require_fast("suggest piece")?;
-                trace!(index, "received suggest piece; suggestions are only advisory, ignoring");
+                trace!(
+                    index,
+                    "received suggest piece; suggestions are only advisory, ignoring"
+                );
             }
-            Message::Extended(ExtendedMessage::UtPex(_)) if !self.state.pex_enabled_for_session() => {
+            Message::Extended(ExtendedMessage::UtPex(_))
+                if !self.state.pex_enabled_for_session() =>
+            {
                 trace!("peer exchange is off, ignoring PEX message");
             }
             Message::Extended(ExtendedMessage::UtPex(pex)) => {
@@ -1809,7 +1915,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         Ok(())
     }
 
-    fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8], fast: bool) -> anyhow::Result<usize> {
+    fn serialize_bitfield_message_to_buf(
+        &self,
+        buf: &mut [u8],
+        fast: bool,
+    ) -> anyhow::Result<usize> {
         let g = self.state.lock_read("serialize_bitfield_message_to_buf");
         let have = g.get_chunks()?.get_have_pieces();
         let total = self.state.lengths.total_pieces() as usize;
@@ -1876,7 +1986,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
         }
 
-        if !self.state.metadata.info.info().private && hs.m.ut_pex.is_some() && self.state.pex_enabled_for_session() {
+        if !self.state.metadata.info.info().private
+            && hs.m.ut_pex.is_some()
+            && self.state.pex_enabled_for_session()
+        {
             spawn_with_cancel(
                 debug_span!(
                     parent: self.state.shared.span.clone(),
@@ -2163,8 +2276,8 @@ impl PeerHandler {
                     can_steal: |p| {
                         !choked
                             && self.state.per_piece_locks[p.get_usize()]
-                            .try_write()
-                            .is_some()
+                                .try_write()
+                                .is_some()
                     },
                     picking: Some(crate::piece_picker::PickOptions {
                         priorities: piece_priorities,
@@ -2214,17 +2327,26 @@ impl PeerHandler {
         };
         // qbt-rs: requests from peers we choke are rejected (Fast extension) or ignored (like
         // libtorrent), except for the allowed fast pieces we offered.
-        if self.counters.conn_flags.load(Ordering::Relaxed) & peer::stats::atomic::conn_flags::LOCAL_UNCHOKED == 0
+        if self.counters.conn_flags.load(Ordering::Relaxed)
+            & peer::stats::atomic::conn_flags::LOCAL_UNCHOKED
+            == 0
             && !(fast && self.take_accept_fast(request.index))
         {
             trace!(?request, "request from a choked peer");
             return if fast { reject() } else { Ok(()) };
         }
         // qbt-rs: super seeding: only the pieces we announced to this peer.
-        if let Some(slots) = self.state.peers.with_live(self.addr, |l| l.ext.superseed).flatten()
+        if let Some(slots) = self
+            .state
+            .peers
+            .with_live(self.addr, |l| l.ext.superseed)
+            .flatten()
             && !slots.contains(&Some(request.index))
         {
-            trace!(?request, "request for a piece we don't super seed to this peer");
+            trace!(
+                ?request,
+                "request for a piece we don't super seed to this peer"
+            );
             return if fast { reject() } else { Ok(()) };
         }
 
@@ -2314,7 +2436,9 @@ impl PeerHandler {
         let superseeded = self
             .state
             .peers
-            .with_live(self.addr, |l| l.ext.superseed.is_some_and(|s| s.contains(&Some(have))))
+            .with_live(self.addr, |l| {
+                l.ext.superseed.is_some_and(|s| s.contains(&Some(have)))
+            })
             .unwrap_or(false);
         if superseeded {
             self.state.offer_super_seed_piece(self.addr, Some(have));
@@ -2546,11 +2670,39 @@ impl PeerHandler {
         }
     }
 
-    fn on_i_am_choked(&self) {
+    fn on_i_am_choked(&self) -> anyhow::Result<()> {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
         self.counters
             .set_conn_flag(peer::stats::atomic::conn_flags::REMOTE_UNCHOKED, false);
+        // qbt-rs (upstream #797, libtorrent bt_peer_connection::on_choke): a peer without the
+        // Fast extension discards our requests when it chokes us and won't answer them after
+        // unchoking. Take them as rejected: the pieces go back to the queue (for anyone), and
+        // after the unchoke new requests are sent. With the extension the peer rejects each one
+        // (on_reject_request) or still answers it.
+        if !self.peer_supports_fast() {
+            let pieces = self
+                .state
+                .peers
+                .with_live_mut(self.addr, "choked: forget requests", |live| {
+                    live.forget_all_inflight_requests()
+                })
+                .unwrap_or_default();
+            if !pieces.is_empty() {
+                let mut released = false;
+                {
+                    let mut g = self.state.lock_write("choked: release pieces");
+                    let tracker = g.get_pieces_mut()?;
+                    for piece in pieces {
+                        released |= tracker.release_piece_owned_by(piece, self.addr);
+                    }
+                }
+                if released {
+                    self.state.new_pieces_notify.notify_waiters();
+                }
+            }
+        }
         self.notify_request_slots_changed();
+        Ok(())
     }
 
     fn on_peer_interested(&self) {
@@ -2565,9 +2717,17 @@ impl PeerHandler {
         if let Some(session) = self.state.torrent().session.upgrade() {
             let (global, per_torrent) = session.upload_slots.get();
             let torrent_unchoked = self.state.peers.stats.unchoked.load(Ordering::Relaxed);
-            let session_unchoked = self.state.peers.session_stats.unchoked.load(Ordering::Relaxed);
-            if global.is_none_or(|g| session_unchoked < g) && per_torrent.is_none_or(|p| torrent_unchoked < p) {
-                self.state.set_choke_state(self.addr, crate::choker::ChokeState::Unchoked, false);
+            let session_unchoked = self
+                .state
+                .peers
+                .session_stats
+                .unchoked
+                .load(Ordering::Relaxed);
+            if global.is_none_or(|g| session_unchoked < g)
+                && per_torrent.is_none_or(|p| torrent_unchoked < p)
+            {
+                self.state
+                    .set_choke_state(self.addr, crate::choker::ChokeState::Unchoked, false);
             }
         }
     }
@@ -2612,10 +2772,11 @@ impl PeerHandler {
                 length,
                 data_len,
             ),
-            None => self
-                .state
-                .lengths
-                .chunk_info_from_received_data(piece_index, piece.begin, length),
+            None => {
+                self.state
+                    .lengths
+                    .chunk_info_from_received_data(piece_index, piece.begin, length)
+            }
         };
         let chunk_info = match chunk_info {
             Some(i) => i,
@@ -2696,10 +2857,8 @@ impl PeerHandler {
             )
         });
         // The answer has to fit in one message buffer.
-        let max_hashes = (peer_binary_protocol::MAX_MSG_LEN
-            - 5
-            - peer_binary_protocol::HashRequest::LEN)
-            / 32;
+        let max_hashes =
+            (peer_binary_protocol::MAX_MSG_LEN - 5 - peer_binary_protocol::HashRequest::LEN) / 32;
         let reply = match hashes {
             Some(hashes) if hashes.len() <= max_hashes => {
                 WriterRequest::Hashes(request, hashes.concat().into())
@@ -2875,7 +3034,8 @@ impl PeerHandler {
     /// Whether the choking peer allowed us a piece that it has and we still need.
     fn has_allowed_fast_to_request(&self) -> bool {
         let Some(candidates) = self.state.peers.with_live(self.addr, |l| {
-            l.ext.allowed_fast
+            l.ext
+                .allowed_fast
                 .iter()
                 .copied()
                 .filter(|p| l.bitfield.get(*p as usize).is_some_and(|b| *b))
@@ -2912,7 +3072,11 @@ impl PeerHandler {
             .peers
             .with_live_mut(self.addr, "send_allowed_fast_set", |live| {
                 // libtorrent sends no allowed fast set while super seeding.
-                if !live.supports_fast || live.sent_allowed_fast || live.seeder || live.ext.superseed.is_some() {
+                if !live.supports_fast
+                    || live.sent_allowed_fast
+                    || live.seeder
+                    || live.ext.superseed.is_some()
+                {
                     return;
                 }
                 live.sent_allowed_fast = true;
@@ -2951,7 +3115,11 @@ impl PeerHandler {
             .unwrap_or(false)
     }
 
-    fn chunk_info_for_request(&self, piece: ValidPieceIndex, request: &Request) -> Option<ChunkInfo> {
+    fn chunk_info_for_request(
+        &self,
+        piece: ValidPieceIndex,
+        request: &Request,
+    ) -> Option<ChunkInfo> {
         let v2_data_len = self
             .state
             .metadata
@@ -2965,10 +3133,11 @@ impl PeerHandler {
                 request.length,
                 data_len,
             ),
-            None => self
-                .state
-                .lengths
-                .chunk_info_from_received_data(piece, request.begin, request.length),
+            None => self.state.lengths.chunk_info_from_received_data(
+                piece,
+                request.begin,
+                request.length,
+            ),
         }
     }
 
@@ -3051,10 +3220,29 @@ mod local_network_tests {
 
     #[test]
     fn libtorrent_is_local() {
-        for ip in ["10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.0.1", "127.0.0.1", "100.64.0.1", "::1", "fe80::1", "fec0::1", "fd00::1", "::ffff:192.168.0.2"] {
+        for ip in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.0.1",
+            "127.0.0.1",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "fec0::1",
+            "fd00::1",
+            "::ffff:192.168.0.2",
+        ] {
             assert!(is_local_network(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+        for ip in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2001:db8::1",
+            "::ffff:8.8.8.8",
+        ] {
             assert!(!is_local_network(ip.parse().unwrap()), "{ip}");
         }
     }

@@ -54,7 +54,11 @@ pub trait PeerConnectionHandler {
     }
     /// `fast`: both sides support the Fast extension (BEP 6), so "have all" / "have none" may be
     /// sent instead of a bitfield.
-    fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8], fast: bool) -> anyhow::Result<usize>;
+    fn serialize_bitfield_message_to_buf(
+        &self,
+        buf: &mut [u8],
+        fast: bool,
+    ) -> anyhow::Result<usize>;
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()>;
     fn on_extended_handshake(
         &self,
@@ -247,8 +251,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) =
-            self.connect_maybe_encrypted(connect_timeout, rwtimeout).await?;
+        let (ckind, mut read, mut write) = self
+            .connect_maybe_encrypted(connect_timeout, rwtimeout)
+            .await?;
 
         async move {
             self.handler.on_connected(now.elapsed());
@@ -336,7 +341,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     MseReader::new(read, established.prefix, established.read_cipher)
                         .into_vectored_compat(),
                 );
-                let write: BoxAsyncWrite = Box::new(MseWriter::new(write, established.write_cipher));
+                let write: BoxAsyncWrite =
+                    Box::new(MseWriter::new(write, established.write_cipher));
                 Ok((ckind, read, write))
             }
             Err(e) if policy == EncryptionPolicy::Required => {

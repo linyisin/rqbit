@@ -1,3 +1,6 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-28: clippy cleanup (needless
+// NonZero::get). Licensed under Apache-2.0 like the rest of librqbit-utp; this notice satisfies section 4(b).
+
 /// The receiving side of uTP stream abstraction.
 ///
 /// Users read from UtpStreamReadHalf. When there's nothing more to read
@@ -320,7 +323,7 @@ impl UserRx {
             shared: shared.clone(),
             is_eof: false,
         };
-        let ooq_capacity = max_rx_bytes.get() / max_incoming_payload.get();
+        let ooq_capacity = max_rx_bytes.get() / max_incoming_payload;
         let out_of_order_queue = OutOfOrderQueue::new(
             NonZeroUsize::new(ooq_capacity).unwrap_or_else(|| NonZeroUsize::new(64).unwrap()),
         );

@@ -1,3 +1,5 @@
+// Modified by qbt-rs (2026-12-28): rand 0.10 moved `random_bool` to `RngExt`.
+
 use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -11,7 +13,7 @@ use std::{
 
 use dontfrag::UdpSocketExt;
 use librqbit_dualstack_sockets::PollSendToVectored;
-use rand::Rng;
+use rand::RngExt;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UdpSocket,

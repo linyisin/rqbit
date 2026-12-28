@@ -110,7 +110,10 @@ async fn recheck_detects_corruption() -> anyhow::Result<()> {
 
     // The data is already on disk: the initial check marks everything as present.
     wait_checked(&handle, FILE_LENGTH as u64, true).await?;
-    assert!(progress(&handle).2, "should be finished after the initial check");
+    assert!(
+        progress(&handle).2,
+        "should be finished after the initial check"
+    );
 
     // Corrupt the first piece behind the engine's back. Without a recheck it still thinks it has it.
     overwrite_first_bytes(&file, &[0u8; 1024]);
@@ -119,14 +122,20 @@ async fn recheck_detects_corruption() -> anyhow::Result<()> {
     // Recheck a live torrent: it re-hashes, loses exactly one piece, and goes back to live.
     session.recheck(&handle).await?;
     wait_checked(&handle, (FILE_LENGTH - PIECE_LENGTH as usize) as u64, true).await?;
-    assert!(!progress(&handle).2, "no longer finished after losing a piece");
+    assert!(
+        !progress(&handle).2,
+        "no longer finished after losing a piece"
+    );
 
     // Recheck while paused: it stays paused but still picks up the repaired data.
     session.pause(&handle).await?;
     overwrite_first_bytes(&file, &original_head);
     session.recheck(&handle).await?;
     wait_checked(&handle, FILE_LENGTH as u64, false).await?;
-    assert!(handle.is_paused(), "a paused torrent stays paused after a recheck");
+    assert!(
+        handle.is_paused(),
+        "a paused torrent stays paused after a recheck"
+    );
     assert!(progress(&handle).2);
 
     // Rechecking twice in a row while the first check is still running must not corrupt state.

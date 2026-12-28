@@ -10,12 +10,16 @@ use super::e2e_fast_extension::{PIECES, haves, leecher, poll, seeder};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_super_seeding_reveals_two_pieces_at_a_time() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(90), super_seeding(false)).await.context("test timed out")?
+    timeout(Duration::from_secs(90), super_seeding(false))
+        .await
+        .context("test timed out")?
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_turning_super_seeding_off_reveals_everything() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(90), super_seeding(true)).await.context("test timed out")?
+    timeout(Duration::from_secs(90), super_seeding(true))
+        .await
+        .context("test timed out")?
 }
 
 async fn super_seeding(turn_off: bool) -> anyhow::Result<()> {
@@ -37,7 +41,10 @@ async fn super_seeding(turn_off: bool) -> anyhow::Result<()> {
         let ahead = seen.iter().filter(|p| !have.contains(p)).count();
         if !turn_off {
             // We may already have announced the next piece when the previous one completes.
-            assert!(ahead <= 2, "the super seeder shows {ahead} pieces we don't have: {seen:?} vs {have:?}");
+            assert!(
+                ahead <= 2,
+                "the super seeder shows {ahead} pieces we don't have: {seen:?} vs {have:?}"
+            );
         }
         max_seen = max_seen.max(seen.len());
         if turn_off && have.len() >= 4 {
@@ -50,9 +57,14 @@ async fn super_seeding(turn_off: bool) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    timeout(Duration::from_secs(40), handle.wait_until_completed()).await.context("leecher never finished")??;
+    timeout(Duration::from_secs(40), handle.wait_until_completed())
+        .await
+        .context("leecher never finished")??;
     if !turn_off {
-        assert!(max_seen >= PIECES as usize - 2, "pieces are revealed as we go: {max_seen}");
+        assert!(
+            max_seen >= PIECES as usize - 2,
+            "pieces are revealed as we go: {max_seen}"
+        );
     }
 
     session.stop().await;

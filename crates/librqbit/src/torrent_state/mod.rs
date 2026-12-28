@@ -22,6 +22,8 @@
 //   - 2026-12-25: sync_file_names() (".!qB" extension, ".unwanted" folder, preallocating files
 //     that get selected); update_only_files() calls it.
 //   - 2026-12-26: export_torrent_bytes() (qBittorrent's "Export .torrent").
+//   - 2026-12-29: sync_file_names() also tells the storage which files are wanted
+//     (TorrentStorage::set_file_wanted()).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 pub mod initializing;
@@ -325,10 +327,13 @@ impl ManagedTorrent {
         let output = self.output_folder();
         let metadata = self.metadata.load();
         let m = metadata.as_ref()?;
-        let candidate = crate::session::default_subfolder_for_torrent(&m.info, self.shared.magnet_name.as_deref())
-            .ok()
-            .flatten()
-            .or_else(|| crate::session::single_file_root(&m.info))?;
+        let candidate = crate::session::default_subfolder_for_torrent(
+            &m.info,
+            self.shared.magnet_name.as_deref(),
+        )
+        .ok()
+        .flatten()
+        .or_else(|| crate::session::single_file_root(&m.info))?;
         output.ends_with(&candidate).then_some(candidate)
     }
 
@@ -488,7 +493,8 @@ impl ManagedTorrent {
 
         // Values as already-encoded bencode, keyed by the raw key.
         let mut entries: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = Default::default();
-        if let Ok(BencodeValue::Dict(dict)) = bencode::dyn_from_bytes::<ByteBuf<'_>>(&torrent_bytes) {
+        if let Ok(BencodeValue::Dict(dict)) = bencode::dyn_from_bytes::<ByteBuf<'_>>(&torrent_bytes)
+        {
             for (k, v) in dict {
                 if matches!(k.0, b"info" | b"announce" | b"announce-list" | b"url-list") {
                     continue;
@@ -670,7 +676,11 @@ impl ManagedTorrent {
                     let paused = g.state.take().assert_paused();
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let live = TorrentStateLive::new(paused, tx, token.clone())?;
-                    live.set_piece_picking(g.file_priorities.as_deref(), g.sequential, g.first_last_piece);
+                    live.set_piece_picking(
+                        g.file_priorities.as_deref(),
+                        g.sequential,
+                        g.first_last_piece,
+                    );
                     live.set_super_seeding(g.super_seeding);
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
@@ -796,7 +806,11 @@ impl ManagedTorrent {
         let mut g = self.locked.write();
         g.file_priorities = priorities;
         if let ManagedTorrentState::Live(live) = &g.state {
-            live.set_piece_picking(g.file_priorities.as_deref(), g.sequential, g.first_last_piece);
+            live.set_piece_picking(
+                g.file_priorities.as_deref(),
+                g.sequential,
+                g.first_last_piece,
+            );
         }
         Ok(())
     }
@@ -808,7 +822,11 @@ impl ManagedTorrent {
         let mut g = self.locked.write();
         g.sequential = enabled;
         if let ManagedTorrentState::Live(live) = &g.state {
-            live.set_piece_picking(g.file_priorities.as_deref(), g.sequential, g.first_last_piece);
+            live.set_piece_picking(
+                g.file_priorities.as_deref(),
+                g.sequential,
+                g.first_last_piece,
+            );
         }
     }
 
@@ -822,7 +840,11 @@ impl ManagedTorrent {
         let mut g = self.locked.write();
         g.first_last_piece = enabled;
         if let ManagedTorrentState::Live(live) = &g.state {
-            live.set_piece_picking(g.file_priorities.as_deref(), g.sequential, g.first_last_piece);
+            live.set_piece_picking(
+                g.file_priorities.as_deref(),
+                g.sequential,
+                g.first_last_piece,
+            );
         }
     }
 
@@ -857,7 +879,9 @@ impl ManagedTorrent {
         let availability = self.piece_availability()?;
         self.with_chunk_tracker(|chunks| {
             let have = chunks.get_have_pieces();
-            crate::piece_picker::distributed_copies(&availability, |i| have.as_slice().get(i).is_some_and(|b| *b))
+            crate::piece_picker::distributed_copies(&availability, |i| {
+                have.as_slice().get(i).is_some_and(|b| *b)
+            })
         })
         .ok()
     }
@@ -1117,11 +1141,12 @@ pub(crate) fn sync_file_names(
         if fi.attrs.padding {
             continue;
         }
-        let naming = options.naming(
-            fi.len,
-            have.get(idx).copied().unwrap_or_default(),
-            chunks.is_file_selected(idx),
-        );
+        let wanted = chunks.is_file_selected(idx);
+        // Before it's renamed: a file that is wanted again gets created with its data.
+        if let Err(e) = files.set_file_wanted(idx, wanted) {
+            warn!(file = ?fi.relative_filename, wanted, "error setting file wanted: {e:#}");
+        }
+        let naming = options.naming(fi.len, have.get(idx).copied().unwrap_or_default(), wanted);
         if let Err(e) = files.set_file_naming(idx, naming) {
             warn!(file = ?fi.relative_filename, ?naming, "error renaming file: {e:#}");
         }

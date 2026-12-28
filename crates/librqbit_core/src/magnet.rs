@@ -181,7 +181,11 @@ impl std::fmt::Display for Magnet {
         }
         for seed in self.web_seeds.iter() {
             write_ampersand(f)?;
-            write!(f, "ws={}", url::form_urlencoded::byte_serialize(seed.as_bytes()).collect::<String>())?;
+            write!(
+                f,
+                "ws={}",
+                url::form_urlencoded::byte_serialize(seed.as_bytes()).collect::<String>()
+            )?;
         }
         if let Some(select_only) = &self.select_only
             && !select_only.is_empty()
@@ -210,7 +214,13 @@ mod tests {
     #[test]
     fn web_seeds_from_ws() {
         let m = Magnet::parse("magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5&ws=http%3A%2F%2Fexample.com%2Fa%20b%2F&ws=https://m.example/x").unwrap();
-        assert_eq!(m.web_seeds, vec!["http://example.com/a b/".to_string(), "https://m.example/x".to_string()]);
+        assert_eq!(
+            m.web_seeds,
+            vec![
+                "http://example.com/a b/".to_string(),
+                "https://m.example/x".to_string()
+            ]
+        );
         let again = Magnet::parse(&m.to_string()).unwrap();
         assert_eq!(again.web_seeds, m.web_seeds);
     }

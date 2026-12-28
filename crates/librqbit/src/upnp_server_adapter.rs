@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-28: the test torrent fills in
+// the BitTorrent v2 fields that the fork added to the metainfo types.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{
     collections::{
         HashMap,
@@ -417,6 +421,8 @@ mod tests {
                     sha1: None,
                     symlink_path: None,
                     private: false,
+                    meta_version: None,
+                    file_tree: None,
                 },
                 raw_bytes: Default::default(),
             },
@@ -427,6 +433,7 @@ mod tests {
             publisher_url: None,
             creation_date: None,
             info_hash: Id20::default(),
+            info_hash_v2: None,
         }
     }
 

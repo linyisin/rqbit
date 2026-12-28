@@ -1,6 +1,8 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17:
 //   - BEP 15 scrape (Request::Scrape, Response::Scrape, UdpTrackerClient::scrape) and a typed
 //     TrackerReplyError for error replies.
+//   - 2026-12-28: UdpTrackerClient::new takes ipv4_only, and binds 0.0.0.0 when the IPv6 socket
+//     can't be created (IPv6 turned off on the machine; upstream #666).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -306,16 +308,33 @@ impl UdpTrackerClient {
     pub async fn new(
         cancel_token: CancellationToken,
         bind_device: Option<&BindDevice>,
+        ipv4_only: bool,
     ) -> anyhow::Result<Self> {
-        let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
-        let sock = UdpSocket::bind_udp(
-            addr,
-            librqbit_dualstack_sockets::BindOpts {
-                device: bind_device,
-                ..Default::default()
-            },
-        )
-        .with_context(|| format!("error creating UDP socket at {addr}"))?;
+        let bind = |addr: SocketAddr| {
+            UdpSocket::bind_udp(
+                addr,
+                librqbit_dualstack_sockets::BindOpts {
+                    device: bind_device,
+                    request_dualstack: !ipv4_only,
+                    ..Default::default()
+                },
+            )
+            .with_context(|| format!("error creating UDP socket at {addr}"))
+        };
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let sock = if ipv4_only {
+            bind(v4)?
+        } else {
+            // qbt-rs (upstream #666): on a machine without IPv6 the dual-stack socket can't be
+            // created ("address family not supported"); IPv4 trackers still work.
+            match bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)) {
+                Ok(sock) => sock,
+                Err(e) => {
+                    tracing::warn!("{e:#}, using IPv4 only for UDP trackers");
+                    bind(v4)?
+                }
+            }
+        };
 
         let client = Self {
             state: Arc::new(ClientShared {
@@ -484,7 +503,9 @@ mod tests {
     fn test_scrape_roundtrip() {
         let hash = Id20::new([3u8; 20]);
         let mut buf = [0u8; 64];
-        let len = Request::Scrape(0x1122, hash).serialize(7, &mut buf).unwrap();
+        let len = Request::Scrape(0x1122, hash)
+            .serialize(7, &mut buf)
+            .unwrap();
         assert_eq!(len, 8 + 4 + 4 + 20);
         assert_eq!(&buf[8..12], &2u32.to_be_bytes(), "action 2 = scrape");
         assert_eq!(&buf[16..36], &hash.0);
@@ -506,6 +527,24 @@ mod tests {
             ),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    // qbt-rs (upstream #666): ipv4_only gives an IPv4 socket; otherwise dual stack where the
+    // machine has IPv6.
+    #[tokio::test]
+    async fn test_client_socket_follows_ipv4_only() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let v4 = super::UdpTrackerClient::new(token.clone(), None, true)
+            .await
+            .unwrap();
+        assert!(v4.state.sock.bind_addr().is_ipv4());
+        if std::net::UdpSocket::bind("[::]:0").is_ok() {
+            let dual = super::UdpTrackerClient::new(token.clone(), None, false)
+                .await
+                .unwrap();
+            assert!(dual.state.sock.bind_addr().is_ipv6());
+        }
+        token.cancel();
     }
 
     #[test]

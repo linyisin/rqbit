@@ -12,7 +12,9 @@ use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_connect_peer() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(60), connect_peer()).await.context("test timed out")?
+    timeout(Duration::from_secs(60), connect_peer())
+        .await
+        .context("test timed out")?
 }
 
 async fn connect_peer() -> anyhow::Result<()> {
@@ -34,20 +36,35 @@ async fn connect_peer() -> anyhow::Result<()> {
     let handle = session
         .add_torrent(
             AddTorrent::from_bytes(seeder.bytes.clone()),
-            Some(AddTorrentOptions { disable_trackers: true, ..Default::default() }),
+            Some(AddTorrentOptions {
+                disable_trackers: true,
+                ..Default::default()
+            }),
         )
         .await?
         .into_handle()
         .context("handle")?;
-    poll("live", Duration::from_secs(20), || handle.live().map(|_| ())).await?;
+    poll("live", Duration::from_secs(20), || {
+        handle.live().map(|_| ())
+    })
+    .await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(handle.stats().progress_bytes, 0, "nobody to download from yet");
+    assert_eq!(
+        handle.stats().progress_bytes,
+        0,
+        "nobody to download from yet"
+    );
 
     assert!(handle.connect_peer(seeder.addr)?, "a new address");
     assert!(!handle.connect_peer(seeder.addr)?, "already known");
-    timeout(Duration::from_secs(20), handle.wait_until_completed()).await.context("download")??;
+    timeout(Duration::from_secs(20), handle.wait_until_completed())
+        .await
+        .context("download")??;
     session.pause(&handle).await?;
-    assert!(handle.connect_peer(seeder.addr).is_err(), "a stopped torrent can't connect");
+    assert!(
+        handle.connect_peer(seeder.addr).is_err(),
+        "a stopped torrent can't connect"
+    );
     session.stop().await;
     seeder.session.stop().await;
     Ok(())

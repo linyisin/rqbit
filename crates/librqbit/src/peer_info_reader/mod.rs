@@ -243,7 +243,10 @@ impl Handler {
             let Some(root) = f.pieces_root.as_ref() else {
                 continue;
             };
-            let root: Hash = root.as_ref().try_into().context("pieces root is not 32 bytes")?;
+            let root: Hash = root
+                .as_ref()
+                .try_into()
+                .context("pieces root is not 32 bytes")?;
             if f.length <= piece_length || files.iter().any(|r| r.root == root) {
                 continue;
             }
@@ -264,17 +267,22 @@ impl Handler {
             let mut index = 0;
             while index < f.level_size {
                 let count = (f.level_size - index).min(LAYER_REQUEST_COUNT);
-                self.writer_tx.send(WriterRequest::Message(Message::HashRequest(HashRequest {
-                    pieces_root: f.root,
-                    base,
-                    index: index.try_into()?,
-                    count: count.try_into()?,
-                    proof_layers: 0,
-                })))?;
+                self.writer_tx
+                    .send(WriterRequest::Message(Message::HashRequest(HashRequest {
+                        pieces_root: f.root,
+                        base,
+                        index: index.try_into()?,
+                        count: count.try_into()?,
+                        proof_layers: 0,
+                    })))?;
                 index += count;
             }
         }
-        self.layers.lock().replace(PendingLayers { info, info_bytes, files });
+        self.layers.lock().replace(PendingLayers {
+            info,
+            info_bytes,
+            files,
+        });
         Ok(())
     }
 }
@@ -284,7 +292,11 @@ impl PeerConnectionHandler for Handler {
         false
     }
 
-    fn serialize_bitfield_message_to_buf(&self, _buf: &mut [u8], _fast: bool) -> anyhow::Result<usize> {
+    fn serialize_bitfield_message_to_buf(
+        &self,
+        _buf: &mut [u8],
+        _fast: bool,
+    ) -> anyhow::Result<usize> {
         Ok(0)
     }
 
@@ -301,12 +313,11 @@ impl PeerConnectionHandler for Handler {
         trace!("{}: received message: {:?}", self.addr, msg);
 
         if let Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Data(ref utdata))) = msg {
-            let piece_ready = self
-                .locked
-                .write()
-                .as_mut()
-                .unwrap()
-                .record_piece(utdata, &self.info_hash, self.info_hash_v2.as_ref())?;
+            let piece_ready = self.locked.write().as_mut().unwrap().record_piece(
+                utdata,
+                &self.info_hash,
+                self.info_hash_v2.as_ref(),
+            )?;
             if piece_ready {
                 let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
                 let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
@@ -337,21 +348,35 @@ impl PeerConnectionHandler for Handler {
                     .iter_mut()
                     .find(|f| f.root == h.request.pieces_root)
                     .context("hashes for a file we didn't ask about")?;
-                let mut bytes = Vec::with_capacity(h.hashes_0.as_ref().len() + h.hashes_1.as_ref().len());
+                let mut bytes =
+                    Vec::with_capacity(h.hashes_0.as_ref().len() + h.hashes_1.as_ref().len());
                 bytes.extend_from_slice(h.hashes_0.as_ref());
                 bytes.extend_from_slice(h.hashes_1.as_ref());
                 if bytes.len() < h.request.count as usize * 32 {
                     anyhow::bail!("peer sent fewer hashes than requested");
                 }
-                for (i, node) in bytes.as_chunks::<32>().0.iter().take(h.request.count as usize).enumerate() {
+                for (i, node) in bytes
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .take(h.request.count as usize)
+                    .enumerate()
+                {
                     if let Some(slot) = file.received.get_mut(h.request.index as usize + i) {
                         *slot = Some(*node);
                     }
                 }
-                pending.files.iter().all(|f| f.received.iter().all(Option::is_some))
+                pending
+                    .files
+                    .iter()
+                    .all(|f| f.received.iter().all(Option::is_some))
             };
             if done {
-                let pending = self.layers.lock().take().context("bug: no pending layers")?;
+                let pending = self
+                    .layers
+                    .lock()
+                    .take()
+                    .context("bug: no pending layers")?;
                 let mut layers = PieceLayers::new();
                 for f in pending.files {
                     let nodes: Vec<Hash> = f.received.into_iter().map(Option::unwrap).collect();

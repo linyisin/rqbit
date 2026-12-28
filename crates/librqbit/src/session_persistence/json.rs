@@ -1,12 +1,14 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17:
 //   - persist the current output folder (it can change with Session::move_storage).
+//   - 2026-12-28: counts bitfield writes in flight, so Session::stop can wait for them (upstream
+//     #735).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{any::TypeId, collections::HashMap, path::PathBuf};
 
 use crate::{
     api::TorrentIdOrHash,
-    bitv::{BitV, DiskBackedBitV},
+    bitv::{BitV, DiskBackedBitV, PendingFlushes},
     bitv_factory::BitVFactory,
     session::TorrentId,
     spawn_utils::BlockingSpawner,
@@ -35,6 +37,8 @@ pub struct JsonSessionPersistenceStore {
     db_filename: PathBuf,
     db_content: tokio::sync::RwLock<SerializedSessionDatabase>,
     spawner: BlockingSpawner,
+    /// qbt-rs: bitfield writes queued and not done yet (BitVFactory::wait_flushed).
+    pending_flushes: std::sync::Arc<PendingFlushes>,
 }
 
 impl std::fmt::Debug for JsonSessionPersistenceStore {
@@ -71,6 +75,7 @@ impl JsonSessionPersistenceStore {
             output_folder,
             db_content: tokio::sync::RwLock::new(db),
             spawner,
+            pending_flushes: Default::default(),
         })
     }
 
@@ -194,7 +199,9 @@ impl BitVFactory for JsonSessionPersistenceStore {
     async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<Option<Box<dyn BitV>>> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
-        match DiskBackedBitV::new(filename, self.spawner.clone()).await {
+        match DiskBackedBitV::new(filename, self.spawner.clone(), self.pending_flushes.clone())
+            .await
+        {
             Ok(bitv) => Ok(Some(bitv.into_dyn())),
             Err(e) => {
                 if let Some(e) = e.downcast_ref::<std::io::Error>()
@@ -237,10 +244,18 @@ impl BitVFactory for JsonSessionPersistenceStore {
             .await
             .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))?;
         trace!(?filename, "stored initial check bitfield");
-        Ok(DiskBackedBitV::new(filename.clone(), self.spawner.clone())
-            .await
-            .with_context(|| format!("error constructing MmapBitV from file {filename:?}"))?
-            .into_dyn())
+        Ok(DiskBackedBitV::new(
+            filename.clone(),
+            self.spawner.clone(),
+            self.pending_flushes.clone(),
+        )
+        .await
+        .with_context(|| format!("error constructing MmapBitV from file {filename:?}"))?
+        .into_dyn())
+    }
+
+    async fn wait_flushed(&self) {
+        self.pending_flushes.wait().await
     }
 }
 

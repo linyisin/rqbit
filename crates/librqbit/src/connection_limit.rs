@@ -27,7 +27,11 @@ pub(crate) struct ConnectionLimit {
 impl ConnectionLimit {
     pub fn new(limit: Option<usize>) -> Self {
         let limit = limit.unwrap_or(UNLIMITED).min(UNLIMITED);
-        Self { sem: Arc::new(Semaphore::new(limit)), limit: AtomicUsize::new(limit), debt: AtomicUsize::new(0) }
+        Self {
+            sem: Arc::new(Semaphore::new(limit)),
+            limit: AtomicUsize::new(limit),
+            debt: AtomicUsize::new(0),
+        }
     }
 
     /// The current limit (`None` = unlimited).
@@ -42,11 +46,13 @@ impl ConnectionLimit {
         if new > old {
             let mut add = new - old;
             // Pay back debt first.
-            let _ = self.debt.try_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
-                let paid = debt.min(add);
-                add -= paid;
-                Some(debt - paid)
-            });
+            let _ = self
+                .debt
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
+                    let paid = debt.min(add);
+                    add -= paid;
+                    Some(debt - paid)
+                });
             self.sem.add_permits(add);
         } else if new < old {
             let remove = old - new;
@@ -87,7 +93,9 @@ impl ConnectionLimit {
     /// How many connections hold a permit (tests).
     #[cfg(test)]
     pub fn in_use(&self) -> usize {
-        self.limit.load(Ordering::Relaxed) - self.sem.available_permits() - self.debt.load(Ordering::Relaxed)
+        self.limit.load(Ordering::Relaxed)
+            - self.sem.available_permits()
+            - self.debt.load(Ordering::Relaxed)
     }
 }
 
@@ -100,7 +108,10 @@ pub(crate) struct PeerPermit {
 
 impl PeerPermit {
     pub fn new(torrent: OwnedSemaphorePermit, global: OwnedSemaphorePermit) -> Self {
-        Self { _torrent: torrent, _global: global }
+        Self {
+            _torrent: torrent,
+            _global: global,
+        }
     }
 }
 
@@ -155,6 +166,9 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!waiter.is_finished());
         drop(held);
-        let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), waiter).await.unwrap().unwrap();
+        let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

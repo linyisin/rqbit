@@ -14,8 +14,8 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use buffers::ByteBuf;
 use bencode::BencodeValue;
+use buffers::ByteBuf;
 use librqbit_core::hash_id::Id20;
 use parking_lot::RwLock;
 use url::Url;
@@ -137,7 +137,12 @@ impl TrackerStatuses {
 
     /// qbt-rs: whether the last reannounce (or a removal) concerns this tracker.
     pub(crate) fn reannounce_applies(&self, url: &Url) -> bool {
-        self.is_removed(url) || self.reannounce_targets.read().as_ref().is_none_or(|t| t.contains(url.as_str()))
+        self.is_removed(url)
+            || self
+                .reannounce_targets
+                .read()
+                .as_ref()
+                .is_none_or(|t| t.contains(url.as_str()))
     }
 
     /// qbt-rs: add a tracker while running. A running TrackerComms starts announcing to it
@@ -203,7 +208,10 @@ impl TrackerStatuses {
             }
             None => c.streams += 1,
         }
-        RunningGuard { statuses: self.clone(), tracker: tracker.map(|u| u.to_string()) }
+        RunningGuard {
+            statuses: self.clone(),
+            tracker: tracker.map(|u| u.to_string()),
+        }
     }
 
     /// qbt-rs: number of running TrackerComms streams for this torrent.
@@ -218,7 +226,12 @@ impl TrackerStatuses {
 
     /// All known trackers with their status.
     pub fn snapshot(&self) -> Vec<(String, TrackerStatus)> {
-        let mut v: Vec<_> = self.map.read().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut v: Vec<_> = self
+            .map
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
@@ -262,13 +275,17 @@ pub struct ScrapeCounts {
 
 /// Parse an HTTP scrape response: `d5:filesd20:<info hash>d8:completei..e10:downloadedi..e10:incompletei..eeee`.
 pub fn parse_http_scrape(body: &[u8], info_hash: &Id20) -> anyhow::Result<ScrapeCounts> {
-    let value: BencodeValue<ByteBuf<'_>> = bencode::dyn_from_bytes(body).map_err(|e| e.into_anyhow())?;
+    let value: BencodeValue<ByteBuf<'_>> =
+        bencode::dyn_from_bytes(body).map_err(|e| e.into_anyhow())?;
     let BencodeValue::Dict(top) = value else {
         bail!("scrape response is not a dictionary")
     };
     let key = |k: &'static [u8]| ByteBuf::from(k);
     if let Some(BencodeValue::Bytes(reason)) = top.get(&key(b"failure reason")) {
-        bail!("tracker returned failure: {}", String::from_utf8_lossy(reason.as_ref()));
+        bail!(
+            "tracker returned failure: {}",
+            String::from_utf8_lossy(reason.as_ref())
+        );
     }
     let Some(BencodeValue::Dict(files)) = top.get(&key(b"files")) else {
         bail!("scrape response has no \"files\"")
@@ -305,7 +322,9 @@ mod tests {
             Some("http://example.com/scrape".into())
         );
         assert_eq!(
-            s(http_scrape_url(&u("http://example.com/x/announce.php?passkey=abc"))),
+            s(http_scrape_url(&u(
+                "http://example.com/x/announce.php?passkey=abc"
+            ))),
             Some("http://example.com/x/scrape.php?passkey=abc".into())
         );
         assert_eq!(
@@ -353,7 +372,8 @@ mod tests {
         let a = Url::parse("udp://b.example:1/announce").unwrap();
         let b = Url::parse("http://a.example/announce").unwrap();
         s.register(&a);
-        s.clone().update(&b, |st| st.state = TrackerStatusState::Working);
+        s.clone()
+            .update(&b, |st| st.state = TrackerStatusState::Working);
         let snap = s.snapshot();
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0].0, b.to_string());

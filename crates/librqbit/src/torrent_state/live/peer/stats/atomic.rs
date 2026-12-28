@@ -1,5 +1,6 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-22: PeerCountersAtomic::conn_flags
 // (choke/interest/direction/encryption of the current connection, for qBittorrent's peer flags).
+//   - 2026-12-28: PeerStats::dead_since (upstream #363).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -99,6 +100,9 @@ fn backoff() -> ExponentialBackoff {
 pub(crate) struct PeerStats {
     pub counters: Arc<PeerCountersAtomic>,
     pub backoff: ExponentialBackoff,
+    /// qbt-rs: when the peer last became Dead (waiting for the backoff), see
+    /// PeerStates::add_if_not_seen.
+    pub dead_since: Option<std::time::Instant>,
 }
 
 impl Default for PeerStats {
@@ -106,6 +110,7 @@ impl Default for PeerStats {
         Self {
             counters: Arc::new(Default::default()),
             backoff: backoff(),
+            dead_since: None,
         }
     }
 }

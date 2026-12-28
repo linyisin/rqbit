@@ -1,3 +1,8 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-28: the output folder is now
+// behind a lock (Session::move_storage can change it), and so are the trackers; read both before
+// the query so no lock guard is held across an await.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::path::PathBuf;
 
 use crate::{
@@ -102,6 +107,19 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .as_ref()
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
+        // Read the locked fields first: their guards must not live across the await below.
+        let trackers = torrent
+            .shared()
+            .trackers
+            .read()
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>();
+        let output_folder = torrent
+            .output_folder()
+            .to_str()
+            .context("output_folder")?
+            .to_owned();
         let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused)
         VALUES($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT(id) DO NOTHING";
@@ -109,24 +127,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind::<i32>(id.try_into()?)
             .bind(&torrent.info_hash().0[..])
             .bind(torrent_bytes.as_ref())
-            .bind(
-                torrent
-                    .shared()
-                    .trackers
-                    .read()
-                    .iter()
-                    .map(|t| t.to_string())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                torrent
-                    .shared()
-                    .options
-                    .output_folder
-                    .to_str()
-                    .context("output_folder")?
-                    .to_owned(),
-            )
+            .bind(trackers)
+            .bind(output_folder)
             .bind(torrent.only_files().map(|o| {
                 o.into_iter()
                     .filter_map(|o| o.try_into().ok())

@@ -1,5 +1,6 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: Probe also records
 // set_file_naming() and preallocate(), and assert_forwards_defaults() checks them.
+// 2026-12-29: and set_file_wanted().
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // A storage that records what reached it, to check the wrappers around one against.
@@ -41,6 +42,8 @@ pub(crate) struct Probe {
     pub naming: Mutex<Vec<(usize, FileNaming)>>,
     /// qbt-rs: what preallocate() was called with, in order.
     pub preallocated: Mutex<Vec<(usize, u64)>>,
+    /// qbt-rs: what set_file_wanted() was called with, in order.
+    pub wanted: Mutex<Vec<(usize, bool)>>,
 }
 
 impl TorrentStorage for Probe {
@@ -90,6 +93,11 @@ impl TorrentStorage for Probe {
         self.preallocated.lock().push((file_id, length));
         Ok(())
     }
+
+    fn set_file_wanted(&self, file_id: usize, wanted: bool) -> anyhow::Result<()> {
+        self.wanted.lock().push((file_id, wanted));
+        Ok(())
+    }
 }
 
 // Everything a wrapper has to pass through to the storage it wraps and can't decide on
@@ -117,5 +125,11 @@ pub(crate) fn assert_forwards_defaults<S: TorrentStorage>(storage: &S, probe: &P
         *probe.preallocated.lock(),
         vec![(1, 10)],
         "preallocate() didn't reach the storage: the disk space is never reserved"
+    );
+    storage.set_file_wanted(1, false).unwrap();
+    assert_eq!(
+        *probe.wanted.lock(),
+        vec![(1, false)],
+        "set_file_wanted() didn't reach the storage: files nobody wants get created"
     );
 }

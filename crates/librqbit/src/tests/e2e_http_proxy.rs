@@ -29,7 +29,9 @@ async fn connect_proxy() -> (String, Arc<AtomicUsize>) {
     let count = tunnels.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut client, _)) = listener.accept().await else { return };
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
             let count = count.clone();
             tokio::spawn(async move {
                 let mut head = Vec::new();
@@ -43,14 +45,26 @@ async fn connect_proxy() -> (String, Arc<AtomicUsize>) {
                 let head = String::from_utf8(head).ok()?;
                 // "user:pass" in base64.
                 if !head.contains("Proxy-Authorization: Basic dXNlcjpwYXNz") {
-                    client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").await.ok()?;
+                    client
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                        .await
+                        .ok()?;
                     return None;
                 }
-                let target = head.strip_prefix("CONNECT ")?.split_whitespace().next()?.to_string();
+                let target = head
+                    .strip_prefix("CONNECT ")?
+                    .split_whitespace()
+                    .next()?
+                    .to_string();
                 let mut upstream = TcpStream::connect(target).await.ok()?;
-                client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.ok()?;
+                client
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .ok()?;
                 count.fetch_add(1, Ordering::Relaxed);
-                tokio::io::copy_bidirectional(&mut client, &mut upstream).await.ok()?;
+                tokio::io::copy_bidirectional(&mut client, &mut upstream)
+                    .await
+                    .ok()?;
                 Some(())
             });
         }
@@ -81,12 +95,18 @@ async fn download(proxy_url: String, trackers_only: bool) -> anyhow::Result<()> 
     let handle = session
         .add_torrent(
             AddTorrent::from_bytes(seeder.handle.with_metadata(|m| m.torrent_bytes.clone())?),
-            Some(AddTorrentOptions { initial_peers: Some(vec![seeder.addr]), disable_trackers: true, ..Default::default() }),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![seeder.addr]),
+                disable_trackers: true,
+                ..Default::default()
+            }),
         )
         .await?
         .into_handle()
         .context("handle")?;
-    timeout(Duration::from_secs(60), handle.wait_until_completed()).await.context("download through the proxy")??;
+    timeout(Duration::from_secs(60), handle.wait_until_completed())
+        .await
+        .context("download through the proxy")??;
     session.stop().await;
     seeder.session.stop().await;
     Ok(())
@@ -96,7 +116,10 @@ async fn download(proxy_url: String, trackers_only: bool) -> anyhow::Result<()> 
 async fn test_peers_through_http_proxy() -> anyhow::Result<()> {
     let (url, tunnels) = connect_proxy().await;
     download(url, false).await?;
-    assert!(tunnels.load(Ordering::Relaxed) >= 1, "the peer connection should go through the proxy");
+    assert!(
+        tunnels.load(Ordering::Relaxed) >= 1,
+        "the peer connection should go through the proxy"
+    );
     Ok(())
 }
 
@@ -114,6 +137,8 @@ async fn test_http_proxy_refusal_is_an_error() {
     let bad = url.replace("user:pass", "user:wrong");
     let proxy = crate::stream_connect::SocksProxyConfig::parse(&bad).unwrap();
     let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
-    let err = super::super::stream_connect::http_connect_for_tests(&proxy, addr).await.unwrap_err();
+    let err = super::super::stream_connect::http_connect_for_tests(&proxy, addr)
+        .await
+        .unwrap_err();
     assert!(format!("{err:#}").contains("407"), "{err:#}");
 }

@@ -1,3 +1,8 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-29: FilesystemStorage no
+// longer creates files at init until something is written to them; this example maps every
+// file, so it creates them first.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::path::Path;
 
 use anyhow::Context;
@@ -109,6 +114,7 @@ impl TorrentStorage for MmapFilesystemStorage {
         self.fs.init(shared, metadata)?;
         let mut mmaps = Vec::new();
         for (idx, file) in self.fs.opened_files.iter().enumerate() {
+            file.ensure_created()?;
             let fg = file.lock_write()?;
             fg.set_len(metadata.file_infos[idx].len)
                 .context("mmap storage: error setting length")?;

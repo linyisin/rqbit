@@ -1,5 +1,7 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-21: pieces of v2-only
 // torrents (BEP 52) are checked against their merkle subtree (`PieceHasher`) instead of SHA-1.
+// 2026-12-29: a piece the part file doesn't have is missing, and the rest of its file is
+// still checked (the file isn't broken; see storage/filesystem/part_file.rs).
 
 use std::{
     marker::PhantomData,
@@ -193,12 +195,18 @@ impl<'a> FileOps<'a> {
                     &mut read_buffer,
                     to_read_in_file,
                 ) {
+                    some_files_broken = true;
+                    if err
+                        .downcast_ref::<crate::storage::filesystem::NotInPartFile>()
+                        .is_some()
+                    {
+                        continue;
+                    }
                     debug!(
                         "error reading from file {} ({:?}) at {}: {:#}",
                         current_file.index, current_file.fi.relative_filename, pos, &err
                     );
                     current_file.is_broken = true;
-                    some_files_broken = true;
                 }
             }
 

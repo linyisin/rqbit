@@ -3,6 +3,8 @@
 // (LivePeerState::am_unchoked and friends, see crate::choker); Fast extension (BEP 6) state
 // (supports_fast, allowed_fast, accept_fast) and LivePeerState::forget_inflight_request();
 // super seeding (BEP 16) state (superseed, became_uninterested).
+//   - 2026-12-28: forget_all_inflight_requests() (choked by a peer without the Fast extension);
+//     set_state() records when the peer became Dead (upstream #363).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 pub mod stats;
@@ -166,6 +168,13 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
         }
+        // qbt-rs (upstream #363): PeerStates::add_if_not_seen needs to know how long it has been
+        // waiting.
+        self.stats.dead_since = match (&self.state, &new) {
+            (PeerState::Dead, PeerState::Dead) => self.stats.dead_since,
+            (_, PeerState::Dead) => Some(std::time::Instant::now()),
+            _ => None,
+        };
         // qbt-rs: piece availability follows the live peers' bitfields.
         if let PeerState::Live(l) = &self.state {
             counters.availability.remove(&l.bitfield);
@@ -401,6 +410,29 @@ impl LivePeerState {
             self.request_slots_changed.notify_waiters();
         }
         removed
+    }
+
+    /// qbt-rs: a peer without the Fast extension choked us, which discards every request it
+    /// hasn't answered (BEP 3). Forget them all; blocks already on their way are tolerated like
+    /// cancelled ones. Returns the pieces they were for (upstream #797, libtorrent's
+    /// bt_peer_connection::on_choke).
+    pub fn forget_all_inflight_requests(&mut self) -> Vec<ValidPieceIndex> {
+        if self.inflight_requests.is_empty() {
+            return Vec::new();
+        }
+        let dropped = u32::try_from(self.inflight_requests.len()).unwrap_or(u32::MAX);
+        self.late_cancelled_request_tolerance = self
+            .late_cancelled_request_tolerance
+            .saturating_add(dropped);
+        let mut pieces: Vec<ValidPieceIndex> = self
+            .inflight_requests
+            .drain()
+            .map(|r| r.piece_index)
+            .collect();
+        pieces.sort_unstable_by_key(|p| p.get());
+        pieces.dedup();
+        self.request_slots_changed.notify_waiters();
+        pieces
     }
 
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {

@@ -8,8 +8,8 @@ use anyhow::Context;
 use tokio::time::timeout;
 
 use crate::{
-    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, Session, SessionOptions,
-    create_torrent,
+    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, Session,
+    SessionOptions, create_torrent,
     limits::LimitsConfig,
     spawn_utils::BlockingSpawner,
     tests::test_util::{create_new_file_with_random_content, setup_test_logging},
@@ -17,7 +17,9 @@ use crate::{
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_upload_slots_and_optimistic_unchoke() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(120), slots()).await.context("choker test timed out")?
+    timeout(Duration::from_secs(120), slots())
+        .await
+        .context("choker test timed out")?
 }
 
 async fn slots() -> anyhow::Result<()> {
@@ -27,7 +29,10 @@ async fn slots() -> anyhow::Result<()> {
     create_new_file_with_random_content(&file, 1024 * 1024);
     let torrent = create_torrent(
         &file,
-        CreateTorrentOptions { piece_length: Some(16 * 1024), ..Default::default() },
+        CreateTorrentOptions {
+            piece_length: Some(16 * 1024),
+            ..Default::default()
+        },
         &BlockingSpawner::new(1),
     )
     .await?;
@@ -55,14 +60,26 @@ async fn slots() -> anyhow::Result<()> {
     let seeder_handle = seeder
         .add_torrent(
             AddTorrent::from_bytes(bytes.clone()),
-            Some(AddTorrentOptions { overwrite: true, disable_trackers: true, ..Default::default() }),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                disable_trackers: true,
+                ..Default::default()
+            }),
         )
         .await?
         .into_handle()
         .context("handle")?;
-    timeout(Duration::from_secs(20), seeder_handle.wait_until_completed()).await.context("seeder check")??;
+    timeout(
+        Duration::from_secs(20),
+        seeder_handle.wait_until_completed(),
+    )
+    .await
+    .context("seeder check")??;
     // Slow enough that the three downloads overlap.
-    seeder_handle.set_ratelimits(LimitsConfig { download_bps: None, upload_bps: NonZeroU32::new(256 * 1024) });
+    seeder_handle.set_ratelimits(LimitsConfig {
+        download_bps: None,
+        upload_bps: NonZeroU32::new(256 * 1024),
+    });
     let seeder_addr = seeder.listen_addr().context("seeder must listen")?;
 
     let mut clients = Vec::new();
@@ -109,7 +126,10 @@ async fn slots() -> anyhow::Result<()> {
         if interested == 3 {
             saw_three_interested = true;
         }
-        if candidates.iter().any(|(_, c)| c.state == crate::choker::ChokeState::Optimistic) {
+        if candidates
+            .iter()
+            .any(|(_, c)| c.state == crate::choker::ChokeState::Optimistic)
+        {
             saw_optimistic = true;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -119,7 +139,9 @@ async fn slots() -> anyhow::Result<()> {
 
     // The optimistic slot rotates, so everybody finishes.
     for (_, handle) in &clients {
-        timeout(Duration::from_secs(60), handle.wait_until_completed()).await.context("leecher never finished")??;
+        timeout(Duration::from_secs(60), handle.wait_until_completed())
+            .await
+            .context("leecher never finished")??;
     }
     for (client, _) in clients {
         client.stop().await;

@@ -1,6 +1,8 @@
 // Added by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: end-to-end test for
 // DiskOptions (qBittorrent's ".!qB" extension for incomplete files, ".unwanted" folder and
 // preallocation). Licensed under Apache-2.0 like the rest of rqbit.
+// 2026-12-29: a file that was never wanted isn't created at all (libtorrent's part file); the
+// ".unwanted" folder is for files that have data, so b.bin is downloaded before it's unwanted.
 
 use std::{
     collections::HashSet,
@@ -14,8 +16,9 @@ use anyhow::Context;
 use tokio::time::timeout;
 
 use crate::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, ListenerMode, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, TorrentStatsState, api::TorrentIdOrHash,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, ListenerMode,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, TorrentStatsState,
+    api::TorrentIdOrHash,
     create_torrent,
     spawn_utils::BlockingSpawner,
     storage::DiskOptions,
@@ -217,20 +220,19 @@ async fn disk_options() -> anyhow::Result<()> {
         .context("leecher handle")?;
     let dl = handle.output_folder();
     wait_state(&handle, TorrentStatsState::Paused, false).await?;
-    // 1. Nothing downloaded yet: every file has the extension; b.bin isn't wanted.
-    wait_files(&dl, &[".unwanted/b.bin.!qB", "a.bin.!qB", "sub/c.bin.!qB"]).await?;
-    // Files being downloaded are preallocated, the one that isn't isn't.
+    // 1. Nothing downloaded yet: the files being downloaded have the extension and are
+    //    preallocated; b.bin isn't wanted, so it isn't created at all (like qBittorrent).
+    wait_files(&dl, &["a.bin.!qB", "sub/c.bin.!qB"]).await?;
     #[cfg(target_os = "linux")]
     {
         assert!(is_allocated(&dl.join("a.bin.!qB"), FILE_LEN));
         assert!(is_allocated(&dl.join("sub/c.bin.!qB"), FILE_LEN));
-        assert!(!is_allocated(&dl.join(".unwanted/b.bin.!qB"), FILE_LEN));
     }
 
     // 2. Downloaded: complete files lose the extension.
     session.unpause(&handle).await?;
     wait_state(&handle, TorrentStatsState::Live, true).await?;
-    wait_files(&dl, &[".unwanted/b.bin.!qB", "a.bin", "sub/c.bin"]).await?;
+    wait_files(&dl, &["a.bin", "sub/c.bin"]).await?;
     for name in ["a.bin", "sub/c.bin"] {
         assert_eq!(
             std::fs::read(dl.join(name))?,
@@ -239,23 +241,29 @@ async fn disk_options() -> anyhow::Result<()> {
         );
     }
 
-    // 3. Turning the ".unwanted" folder off and on moves b.bin out and back in.
+    // 3. b.bin downloaded and then unwanted: a file with data stays, in ".unwanted".
+    session
+        .update_only_files(&handle, &HashSet::from([a, b, c]))
+        .await?;
+    wait_state(&handle, TorrentStatsState::Live, true).await?;
+    wait_files(&dl, &["a.bin", "b.bin", "sub/c.bin"]).await?;
+    session
+        .update_only_files(&handle, &HashSet::from([a, c]))
+        .await?;
+    wait_files(&dl, &[".unwanted/b.bin", "a.bin", "sub/c.bin"]).await?;
+
+    // Turning the ".unwanted" folder off and on moves b.bin out and back in.
     session.set_disk_options(DiskOptions {
         unwanted_folder: false,
         ..all_on
     });
-    wait_files(&dl, &["a.bin", "b.bin.!qB", "sub/c.bin"]).await?;
-    assert!(!dl.join(".unwanted").exists(), "the empty folder is removed");
+    wait_files(&dl, &["a.bin", "b.bin", "sub/c.bin"]).await?;
+    assert!(
+        !dl.join(".unwanted").exists(),
+        "the empty folder is removed"
+    );
     session.set_disk_options(all_on);
-    wait_files(&dl, &[".unwanted/b.bin.!qB", "a.bin", "sub/c.bin"]).await?;
-    // And the extension off and on.
-    session.set_disk_options(DiskOptions {
-        append_extension: false,
-        ..all_on
-    });
     wait_files(&dl, &[".unwanted/b.bin", "a.bin", "sub/c.bin"]).await?;
-    session.set_disk_options(all_on);
-    wait_files(&dl, &[".unwanted/b.bin.!qB", "a.bin", "sub/c.bin"]).await?;
 
     // 4. Moving the storage takes b.bin's ".unwanted" folder along, and the torrent finds
     //    its files under those names again when it re-initializes.
@@ -266,10 +274,10 @@ async fn disk_options() -> anyhow::Result<()> {
     wait_state(&handle, TorrentStatsState::Live, true).await?;
     let dl2 = handle.output_folder();
     assert_eq!(dl2, moved_to.path().join("t"));
-    wait_files(&dl2, &[".unwanted/b.bin.!qB", "a.bin", "sub/c.bin"]).await?;
+    wait_files(&dl2, &[".unwanted/b.bin", "a.bin", "sub/c.bin"]).await?;
     assert!(!dl.exists(), "old content folder removed");
 
-    // 5. Selecting b.bin: it leaves ".unwanted" (preallocated), then completes.
+    // 5. Selecting b.bin: it leaves ".unwanted", complete.
     session
         .update_only_files(&handle, &HashSet::from([a, b, c]))
         .await?;
@@ -286,7 +294,9 @@ async fn disk_options() -> anyhow::Result<()> {
         .update_only_files(&handle, &HashSet::from([a, c]))
         .await?;
     wait_files(&dl2, &[".unwanted/b.bin", "a.bin", "sub/c.bin"]).await?;
-    session.delete(TorrentIdOrHash::Id(handle.id()), true).await?;
+    session
+        .delete(TorrentIdOrHash::Id(handle.id()), true)
+        .await?;
     assert!(!dl2.exists(), "left behind: {:?}", files_under(&dl2));
 
     session.stop().await;

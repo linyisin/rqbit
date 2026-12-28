@@ -352,18 +352,28 @@ mod tests {
         let ok = |begin, len| l.chunk_info_from_received_data_v2(p0, begin, len, data_len);
 
         let short = ok(16384, 20000 - 16384).unwrap();
-        assert_eq!((short.chunk_index, short.offset, short.size), (1, 16384, 3616));
+        assert_eq!(
+            (short.chunk_index, short.offset, short.size),
+            (1, 16384, 3616)
+        );
         assert_eq!(short.absolute_index, 1);
         // The full blocks, padding included, still work.
         assert_eq!(ok(0, 16384).unwrap().size, 16384);
         assert_eq!(ok(16384, 16384).unwrap().size, 16384);
         // Anything else doesn't.
         assert!(ok(16384, 3000).is_none(), "shorter than the data");
-        assert!(ok(16384, 4000).is_none(), "longer than the data, shorter than a block");
-        assert!(ok(100, 3516).is_none(), "not block aligned");
-        assert!(l.chunk_info_from_received_data_v2(p0, 0, 100, 100).is_some());
         assert!(
-            l.chunk_info_from_received_data_v2(p0, 0, 100, 40000).is_none(),
+            ok(16384, 4000).is_none(),
+            "longer than the data, shorter than a block"
+        );
+        assert!(ok(100, 3516).is_none(), "not block aligned");
+        assert!(
+            l.chunk_info_from_received_data_v2(p0, 0, 100, 100)
+                .is_some()
+        );
+        assert!(
+            l.chunk_info_from_received_data_v2(p0, 0, 100, 40000)
+                .is_none(),
             "data length larger than the piece"
         );
     }

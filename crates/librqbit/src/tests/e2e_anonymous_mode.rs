@@ -29,13 +29,18 @@ async fn tracker() -> (String, Arc<Mutex<Vec<String>>>) {
             let head = String::from_utf8_lossy(&buf[..n]).to_string();
             let agent = head
                 .lines()
-                .find_map(|l| l.strip_prefix("user-agent: ").or_else(|| l.strip_prefix("User-Agent: ")))
+                .find_map(|l| {
+                    l.strip_prefix("user-agent: ")
+                        .or_else(|| l.strip_prefix("User-Agent: "))
+                })
                 .unwrap_or("")
                 .to_string();
             seen.lock().unwrap().push(agent);
             let body = b"d8:intervali1800e5:peers0:e";
             let _ = stream
-                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes())
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes(),
+                )
                 .await;
             let _ = stream.write_all(body).await;
         }
@@ -74,19 +79,37 @@ async fn test_anonymous_mode() -> anyhow::Result<()> {
         .into_handle()
         .context("handle")?;
 
-    let agent = poll("an announce", Duration::from_secs(20), || agents.lock().unwrap().first().cloned()).await?;
-    assert_eq!(agent, "curl/7.81.0", "a generic User-Agent for a public torrent's tracker");
+    let agent = poll("an announce", Duration::from_secs(20), || {
+        agents.lock().unwrap().first().cloned()
+    })
+    .await?;
+    assert_eq!(
+        agent, "curl/7.81.0",
+        "a generic User-Agent for a public torrent's tracker"
+    );
 
     // The seeder sees no client version from the anonymous leecher.
     let live = seeder.handle.live().context("seeder live")?;
     poll("the leecher at the seeder", Duration::from_secs(20), || {
-        (!live.per_peer_stats_snapshot(Default::default()).peers.is_empty()).then_some(())
+        (!live
+            .per_peer_stats_snapshot(Default::default())
+            .peers
+            .is_empty())
+        .then_some(())
     })
     .await?;
     // Give the extended handshake time to arrive.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let names: Vec<_> = live.per_peer_stats_snapshot(Default::default()).peers.values().map(|p| p.client_name.clone()).collect::<Vec<_>>();
-    assert!(names.iter().all(|n| n.is_none()), "no client version in the extended handshake: {names:?}");
+    let names: Vec<_> = live
+        .per_peer_stats_snapshot(Default::default())
+        .peers
+        .values()
+        .map(|p| p.client_name.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        names.iter().all(|n| n.is_none()),
+        "no client version in the extended handshake: {names:?}"
+    );
 
     session.stop().await;
     seeder.session.stop().await;

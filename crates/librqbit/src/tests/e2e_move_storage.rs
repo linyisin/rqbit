@@ -75,7 +75,11 @@ async fn test_move_storage() -> anyhow::Result<()> {
 async fn move_storage() -> anyhow::Result<()> {
     setup_test_logging();
     let root = tempfile::TempDir::with_prefix("rqbit_move").unwrap();
-    let (a, b, c) = (root.path().join("a"), root.path().join("b"), root.path().join("c"));
+    let (a, b, c) = (
+        root.path().join("a"),
+        root.path().join("b"),
+        root.path().join("c"),
+    );
 
     // Multi-file torrent "t" with its data already in a/t.
     std::fs::create_dir_all(a.join("t").join("sub")).unwrap();
@@ -109,7 +113,11 @@ async fn move_storage() -> anyhow::Result<()> {
     let handle = add(multi.clone(), None).await?;
     wait_ready(&handle, true).await?;
     assert_eq!(handle.output_folder(), a.join("t"));
-    assert_eq!(handle.save_path(), a, "save path excludes the content folder");
+    assert_eq!(
+        handle.save_path(),
+        a,
+        "save path excludes the content folder"
+    );
 
     // 1. Move a live multi-file torrent: the content folder moves along, the old one is removed.
     session.move_storage(&handle, b.clone()).await?;
@@ -126,7 +134,10 @@ async fn move_storage() -> anyhow::Result<()> {
     assert!(session.move_storage(&handle, c.clone()).await.is_err());
     wait_ready(&handle, true).await?;
     assert_eq!(handle.output_folder(), b.join("t"));
-    assert_eq!(std::fs::read(c.join("t").join("one.bin")).unwrap(), b"user data");
+    assert_eq!(
+        std::fs::read(c.join("t").join("one.bin")).unwrap(),
+        b"user data"
+    );
     assert!(b.join("t").join("sub").join("two.bin").exists());
 
     // 3. A paused torrent stays paused after moving.

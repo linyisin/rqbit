@@ -22,13 +22,18 @@ pub struct FileInfo {
 /// order (sorted by filename, because many torrents have a random file order). `priorities`
 /// is indexed by file index; missing entries count as priority 1 ("normal"). With no
 /// priorities at all this is exactly the old behaviour.
-pub(crate) fn file_download_order(file_infos: &[FileInfo], priorities: Option<&[u8]>) -> Vec<usize> {
+pub(crate) fn file_download_order(
+    file_infos: &[FileInfo],
+    priorities: Option<&[u8]>,
+) -> Vec<usize> {
     let mut order = (0..file_infos.len()).collect::<Vec<usize>>();
     order.sort_by(|a, b| {
         let priority = |id: &usize| priorities.and_then(|p| p.get(*id)).copied().unwrap_or(1);
-        priority(b)
-            .cmp(&priority(a))
-            .then_with(|| file_infos[*a].relative_filename.cmp(&file_infos[*b].relative_filename))
+        priority(b).cmp(&priority(a)).then_with(|| {
+            file_infos[*a]
+                .relative_filename
+                .cmp(&file_infos[*b].relative_filename)
+        })
     });
     order
 }

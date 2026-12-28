@@ -54,7 +54,10 @@ pub fn url_list_from_torrent_bytes(torrent: &[u8]) -> Vec<url::Url> {
     };
     let mut urls: Vec<url::Url> = Vec::new();
     for url in raw {
-        let Some(url) = std::str::from_utf8(url).ok().and_then(|s| url::Url::parse(s.trim()).ok()) else {
+        let Some(url) = std::str::from_utf8(url)
+            .ok()
+            .and_then(|s| url::Url::parse(s.trim()).ok())
+        else {
             continue;
         };
         if matches!(url.scheme(), "http" | "https") && !urls.contains(&url) {
@@ -121,7 +124,12 @@ pub fn segments(files: &[FileSpan], offset: u64, len: u64) -> Vec<Segment> {
         .map(|(file, f)| {
             let start = offset.max(f.offset);
             let stop = end.min(f.offset + f.len);
-            Segment { file, start: start - f.offset, len: stop - start, padding: f.padding }
+            Segment {
+                file,
+                start: start - f.offset,
+                len: stop - start,
+                padding: f.padding,
+            }
         })
         .collect()
 }
@@ -272,7 +280,10 @@ mod tests {
     #[test]
     fn url_list_single_string_or_list() {
         let single = b"d8:announce3:foo4:infod4:name1:ae8:url-list22:http://example.com/a/fe";
-        assert_eq!(url_list_from_torrent_bytes(single), vec![url("http://example.com/a/f")]);
+        assert_eq!(
+            url_list_from_torrent_bytes(single),
+            vec![url("http://example.com/a/f")]
+        );
 
         let list = b"d4:infod4:name1:ae8:url-listl18:http://a.example/x11:ftp://b/c/d18:http://a.example/x18:https://c.example/ee";
         assert_eq!(
@@ -289,12 +300,16 @@ mod tests {
     fn single_file_urls() {
         // The URL is the file itself.
         assert_eq!(
-            file_url(&url("http://h/dir/file.iso"), b"file.iso", None).unwrap().as_str(),
+            file_url(&url("http://h/dir/file.iso"), b"file.iso", None)
+                .unwrap()
+                .as_str(),
             "http://h/dir/file.iso"
         );
         // A directory: the torrent name is appended (escaped).
         assert_eq!(
-            file_url(&url("http://h/dir/"), "my file 中.iso".as_bytes(), None).unwrap().as_str(),
+            file_url(&url("http://h/dir/"), "my file 中.iso".as_bytes(), None)
+                .unwrap()
+                .as_str(),
             "http://h/dir/my%20file%20%E4%B8%AD.iso"
         );
     }
@@ -304,11 +319,15 @@ mod tests {
         let path: [&[u8]; 2] = [b"sub dir", b"a#b.txt"];
         // Missing trailing slash is added (libtorrent does the same).
         assert_eq!(
-            file_url(&url("http://h/pub"), b"Name", Some(&path)).unwrap().as_str(),
+            file_url(&url("http://h/pub"), b"Name", Some(&path))
+                .unwrap()
+                .as_str(),
             "http://h/pub/Name/sub%20dir/a%23b.txt"
         );
         assert_eq!(
-            file_url(&url("http://h/pub/"), b"Name", Some(&path)).unwrap().as_str(),
+            file_url(&url("http://h/pub/"), b"Name", Some(&path))
+                .unwrap()
+                .as_str(),
             "http://h/pub/Name/sub%20dir/a%23b.txt"
         );
     }
@@ -316,26 +335,75 @@ mod tests {
     #[test]
     fn pieces_split_across_files() {
         let files = [
-            FileSpan { offset: 0, len: 10, padding: false },
-            FileSpan { offset: 10, len: 0, padding: false },
-            FileSpan { offset: 10, len: 6, padding: true },
-            FileSpan { offset: 16, len: 40, padding: false },
+            FileSpan {
+                offset: 0,
+                len: 10,
+                padding: false,
+            },
+            FileSpan {
+                offset: 10,
+                len: 0,
+                padding: false,
+            },
+            FileSpan {
+                offset: 10,
+                len: 6,
+                padding: true,
+            },
+            FileSpan {
+                offset: 16,
+                len: 40,
+                padding: false,
+            },
         ];
         assert_eq!(
             segments(&files, 0, 16),
             vec![
-                Segment { file: 0, start: 0, len: 10, padding: false },
-                Segment { file: 2, start: 0, len: 6, padding: true },
+                Segment {
+                    file: 0,
+                    start: 0,
+                    len: 10,
+                    padding: false
+                },
+                Segment {
+                    file: 2,
+                    start: 0,
+                    len: 6,
+                    padding: true
+                },
             ],
             "empty files are skipped"
         );
-        assert_eq!(segments(&files, 32, 16), vec![Segment { file: 3, start: 16, len: 16, padding: false }]);
+        assert_eq!(
+            segments(&files, 32, 16),
+            vec![Segment {
+                file: 3,
+                start: 16,
+                len: 16,
+                padding: false
+            }]
+        );
         assert_eq!(
             segments(&files, 8, 10),
             vec![
-                Segment { file: 0, start: 8, len: 2, padding: false },
-                Segment { file: 2, start: 0, len: 6, padding: true },
-                Segment { file: 3, start: 0, len: 2, padding: false },
+                Segment {
+                    file: 0,
+                    start: 8,
+                    len: 2,
+                    padding: false
+                },
+                Segment {
+                    file: 2,
+                    start: 0,
+                    len: 6,
+                    padding: true
+                },
+                Segment {
+                    file: 3,
+                    start: 0,
+                    len: 2,
+                    padding: false
+                },
             ]
         );
     }
@@ -343,7 +411,9 @@ mod tests {
     #[test]
     fn pseudo_addresses_are_distinct_and_not_routable() {
         assert_ne!(pseudo_addr(0), pseudo_addr(1));
-        let IpAddr::V6(ip) = pseudo_addr(3).ip() else { panic!() };
+        let IpAddr::V6(ip) = pseudo_addr(3).ip() else {
+            panic!()
+        };
         assert_eq!(ip.segments()[0..4], [0x100, 0, 0, 0]);
     }
 
@@ -356,8 +426,14 @@ mod tests {
         list[0].downloaded.fetch_add(5, Ordering::Relaxed);
         list[1].set_error("HTTP 404".into());
         let s = seeds.statuses();
-        assert_eq!((s[0].active, s[0].downloaded_bytes, s[0].error.clone()), (true, 5, None));
-        assert_eq!((s[1].active, s[1].error.as_deref()), (false, Some("HTTP 404")));
+        assert_eq!(
+            (s[0].active, s[0].downloaded_bytes, s[0].error.clone()),
+            (true, 5, None)
+        );
+        assert_eq!(
+            (s[1].active, s[1].error.as_deref()),
+            (false, Some("HTTP 404"))
+        );
         // Becoming active again clears the error.
         list[1].set_active(true);
         assert_eq!(seeds.statuses()[1].error, None);

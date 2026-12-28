@@ -61,7 +61,9 @@ async fn serve(root: PathBuf, behaviour: Behaviour) -> Server {
                 let mut head = Vec::new();
                 let mut buf = [0u8; 1024];
                 while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let Ok(read) = stream.read(&mut buf).await else { return };
+                    let Ok(read) = stream.read(&mut buf).await else {
+                        return;
+                    };
                     if read == 0 {
                         return;
                     }
@@ -113,7 +115,11 @@ async fn serve(root: PathBuf, behaviour: Behaviour) -> Server {
             });
         }
     });
-    Server { addr, requests, paths }
+    Server {
+        addr,
+        requests,
+        paths,
+    }
 }
 
 /// Adds `"url-list": url` to a .torrent (keys don't need to be sorted for the parser).
@@ -146,12 +152,17 @@ async fn download(
     let handle = session
         .add_torrent(
             AddTorrent::from_bytes(torrent),
-            Some(AddTorrentOptions { disable_trackers: true, ..Default::default() }),
+            Some(AddTorrentOptions {
+                disable_trackers: true,
+                ..Default::default()
+            }),
         )
         .await?
         .into_handle()
         .context("handle")?;
-    let finished = timeout(limit, handle.wait_until_completed()).await.is_ok_and(|r| r.is_ok());
+    let finished = timeout(limit, handle.wait_until_completed())
+        .await
+        .is_ok_and(|r| r.is_ok());
     Ok((finished, handle))
 }
 
@@ -166,7 +177,10 @@ async fn test_web_seed_multi_file_with_retry() -> anyhow::Result<()> {
 
     let torrent = create_torrent(
         &content,
-        CreateTorrentOptions { piece_length: Some(32 * 1024), ..Default::default() },
+        CreateTorrentOptions {
+            piece_length: Some(32 * 1024),
+            ..Default::default()
+        },
         &BlockingSpawner::new(1),
     )
     .await?;
@@ -177,7 +191,11 @@ async fn test_web_seed_multi_file_with_retry() -> anyhow::Result<()> {
     let dl = tempfile::TempDir::with_prefix("rqbit_ws_dl").unwrap();
     let session = client(dl.path()).await?;
     let (finished, handle) = download(&session, bytes, Duration::from_secs(60)).await?;
-    assert!(finished, "web seed download did not finish: {:?}", handle.web_seeds());
+    assert!(
+        finished,
+        "web seed download did not finish: {:?}",
+        handle.web_seeds()
+    );
 
     for file in ["a.bin", "sub dir/b #1.bin"] {
         assert_eq!(
@@ -190,8 +208,14 @@ async fn test_web_seed_multi_file_with_retry() -> anyhow::Result<()> {
     assert_eq!(status.len(), 1);
     // Pieces that were in flight when the 503 arrived are thrown away, so it can be a bit more.
     assert!(status[0].downloaded_bytes >= 400_000, "{status:?}");
-    assert_eq!(status[0].error, None, "the error is cleared after a successful retry");
-    assert!(server.requests.load(Ordering::SeqCst) > 1, "the 503 must have been retried");
+    assert_eq!(
+        status[0].error, None,
+        "the error is cleared after a successful retry"
+    );
+    assert!(
+        server.requests.load(Ordering::SeqCst) > 1,
+        "the 503 must have been retried"
+    );
     session.stop().await;
     Ok(())
 }
@@ -204,7 +228,10 @@ async fn test_web_seed_single_file_directory_url() -> anyhow::Result<()> {
     create_new_file_with_random_content(&file, 200_000);
     let torrent = create_torrent(
         &file,
-        CreateTorrentOptions { piece_length: Some(16 * 1024), ..Default::default() },
+        CreateTorrentOptions {
+            piece_length: Some(16 * 1024),
+            ..Default::default()
+        },
         &BlockingSpawner::new(1),
     )
     .await?;
@@ -215,8 +242,15 @@ async fn test_web_seed_single_file_directory_url() -> anyhow::Result<()> {
     let dl = tempfile::TempDir::with_prefix("rqbit_ws_dl").unwrap();
     let session = client(dl.path()).await?;
     let (finished, handle) = download(&session, bytes, Duration::from_secs(60)).await?;
-    assert!(finished, "web seed download did not finish: {:?}", handle.web_seeds());
-    assert_eq!(std::fs::read(dl.path().join("data file.bin"))?, std::fs::read(&file)?);
+    assert!(
+        finished,
+        "web seed download did not finish: {:?}",
+        handle.web_seeds()
+    );
+    assert_eq!(
+        std::fs::read(dl.path().join("data file.bin"))?,
+        std::fs::read(&file)?
+    );
     assert!(server.paths.lock().iter().all(|p| p == "/data%20file.bin"));
     session.stop().await;
     Ok(())
@@ -230,20 +264,28 @@ async fn test_web_seed_without_range_support_is_reported() -> anyhow::Result<()>
     create_new_file_with_random_content(&file, 100_000);
     let torrent = create_torrent(
         &file,
-        CreateTorrentOptions { piece_length: Some(16 * 1024), ..Default::default() },
+        CreateTorrentOptions {
+            piece_length: Some(16 * 1024),
+            ..Default::default()
+        },
         &BlockingSpawner::new(1),
     )
     .await?;
     let server = serve(root.path().to_owned(), Behaviour::NoRanges).await;
-    let bytes =
-        with_url_list(&torrent.as_bytes()?, &format!("http://{}/data.bin", server.addr));
+    let bytes = with_url_list(
+        &torrent.as_bytes()?,
+        &format!("http://{}/data.bin", server.addr),
+    );
 
     let dl = tempfile::TempDir::with_prefix("rqbit_ws_dl").unwrap();
     let session = client(dl.path()).await?;
     let (finished, handle) = download(&session, bytes, Duration::from_secs(3)).await?;
     assert!(!finished);
     let status = handle.web_seeds();
-    assert_eq!(status[0].error.as_deref(), Some("the server does not support range requests"));
+    assert_eq!(
+        status[0].error.as_deref(),
+        Some("the server does not support range requests")
+    );
     assert!(!status[0].active);
     session.stop().await;
     Ok(())
@@ -319,10 +361,18 @@ async fn test_web_seed_skips_padding_files() -> anyhow::Result<()> {
     let dl = tempfile::TempDir::with_prefix("rqbit_ws_dl").unwrap();
     let session = client(dl.path()).await?;
     let (finished, handle) = download(&session, torrent, Duration::from_secs(30)).await?;
-    assert!(finished, "web seed download did not finish: {:?}", handle.web_seeds());
+    assert!(
+        finished,
+        "web seed download did not finish: {:?}",
+        handle.web_seeds()
+    );
     assert_eq!(std::fs::read(dl.path().join("padded/a.bin"))?, a);
     assert_eq!(std::fs::read(dl.path().join("padded/b.bin"))?, b);
-    assert!(server.paths.lock().iter().all(|p| !p.contains(".pad")), "{:?}", server.paths.lock());
+    assert!(
+        server.paths.lock().iter().all(|p| !p.contains(".pad")),
+        "{:?}",
+        server.paths.lock()
+    );
     session.stop().await;
     Ok(())
 }

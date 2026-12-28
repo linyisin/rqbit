@@ -1,6 +1,14 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17:
 //   - add_torrent: allocate torrent ids atomically when session persistence is enabled, so
 //     concurrent adds no longer collide (see the "qbt-rs modification" comment below).
+//   - 2026-12-28: from upstream 582a0d9c, an id that a different torrent already uses is an
+//     error instead of AlreadyManaged with the wrong handle.
+//   - 2026-12-28: trackers get the bytes received from peers as `downloaded` (upstream #793).
+//   - 2026-12-28: stop() also waits (up to 5 s) for the paused torrents' bitfields to be
+//     written (upstream #735); flush_bitfields() writes them without stopping.
+//   - 2026-12-28: the UDP tracker client follows ipv4_only (upstream #666).
+//   - 2026-12-29: deleting a torrent removes its part file (with or without its files, as
+//     qBittorrent does), and move_storage() moves it.
 //   - recheck(): force a full recheck of a torrent's data (qBittorrent's "Force recheck").
 //   - update_file_priorities(): per-file download priorities.
 //   - incoming connections: detect and answer encrypted (MSE/PE) handshakes.
@@ -254,7 +262,11 @@ async fn torrent_from_url(
             .await
             .with_context(|| format!("error reading response body from {url}"))?,
         Some(limit) => {
-            let too_big = || anyhow::anyhow!("the torrent file from {url} is over the size limit of {limit} bytes");
+            let too_big = || {
+                anyhow::anyhow!(
+                    "the torrent file from {url} is over the size limit of {limit} bytes"
+                )
+            };
             if response.content_length().is_some_and(|len| len > limit) {
                 return Err(too_big());
             }
@@ -333,7 +345,9 @@ impl ExcludedFileNames {
                 .char_indices()
                 .any(|(i, c)| c == '.' && i + 1 < file_name.len());
             let excluded = (self.without_extension && no_extension)
-                || names.iter().any(|name| patterns.iter().any(|re| re.is_match(name)));
+                || names
+                    .iter()
+                    .any(|name| patterns.iter().any(|re| re.is_match(name)));
             if excluded {
                 excluded_any = true;
             } else {
@@ -411,7 +425,9 @@ pub enum ContentLayout {
 
 /// qbt-rs: the folder a single-file torrent gets with `ContentLayout::Subfolder` (qBittorrent
 /// `Path::addRootFolder(filePaths, filePaths.at(0).removedExtension())`).
-pub(crate) fn single_file_root<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>) -> Option<PathBuf> {
+pub(crate) fn single_file_root<B: AsRef<[u8]>>(
+    info: &ValidatedTorrentMetaV1Info<B>,
+) -> Option<PathBuf> {
     let mut files = info.iter_file_details().filter(|fd| !fd.attrs().padding);
     let first = files.next()?;
     if files.next().is_some() {
@@ -420,7 +436,9 @@ pub(crate) fn single_file_root<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info
     let path = first.filename.to_pathbuf();
     let stem = path.file_stem()?.to_owned();
     let root = PathBuf::from(stem);
-    root.components().all(|c| matches!(c, Component::Normal(_))).then_some(root)
+    root.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then_some(root)
 }
 
 /// qbt-rs: the folder the files go into under the save path for this layout.
@@ -1011,7 +1029,10 @@ impl Session {
                     b
                 };
 
-                builder.user_agent(user_agent).build().context("error building HTTP(S) client")
+                builder
+                    .user_agent(user_agent)
+                    .build()
+                    .context("error building HTTP(S) client")
             };
             let reqwest_client = build_client(&client_name_and_version)?;
             let anonymous_reqwest_client = build_client(ANONYMOUS_USER_AGENT)?;
@@ -1025,7 +1046,11 @@ impl Session {
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
                     ipv4_only: opts.ipv4_only,
-                    encryption: opts.connect.as_ref().map(|c| c.encryption).unwrap_or_default(),
+                    encryption: opts
+                        .connect
+                        .as_ref()
+                        .map(|c| c.encryption)
+                        .unwrap_or_default(),
                 })
                 .await
                 .context("error creating stream connector")?,
@@ -1053,9 +1078,11 @@ impl Session {
                 None
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
-                .await
-                .context("error creating UDP tracker client")?;
+            // qbt-rs (upstream #666): IPv4 only when asked, or when IPv6 is off on the machine.
+            let udp_tracker_client =
+                UdpTrackerClient::new(token.clone(), bind_device.as_ref(), opts.ipv4_only)
+                    .await
+                    .context("error creating UDP tracker client")?;
 
             let lsd = {
                 if opts.disable_local_service_discovery {
@@ -1126,7 +1153,8 @@ impl Session {
                 "choker",
                 crate::choker::task_choker(
                     Arc::downgrade(&session),
-                    opts.choke_interval.unwrap_or(crate::choker::DEFAULT_CHOKE_INTERVAL),
+                    opts.choke_interval
+                        .unwrap_or(crate::choker::DEFAULT_CHOKE_INTERVAL),
                 ),
             );
 
@@ -1183,11 +1211,16 @@ impl Session {
                         "natpmp_forward",
                         async move {
                             let gateway = crate::natpmp::default_gateway()?;
-                            crate::natpmp::run_forever(gateway, vec![announce_port], crate::natpmp::LEASE, move |ip| {
-                                if let Some(session) = weak.upgrade() {
-                                    session.external_ip.vote_router(ip.into());
-                                }
-                            })
+                            crate::natpmp::run_forever(
+                                gateway,
+                                vec![announce_port],
+                                crate::natpmp::LEASE,
+                                move |ip| {
+                                    if let Some(session) = weak.upgrade() {
+                                        session.external_ip.vote_router(ip.into());
+                                    }
+                                },
+                            )
                             .await
                         },
                     );
@@ -1270,10 +1303,13 @@ impl Session {
         // encrypted (MSE/PE) handshake. Either way the bytes read here are put back in front.
         let policy = self.connector.encryption();
         let mut first = [0u8; 20];
-        tokio::time::timeout(rwtimeout, tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first))
-            .await
-            .context("timeout reading handshake")?
-            .context("error reading handshake")?;
+        tokio::time::timeout(
+            rwtimeout,
+            tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first),
+        )
+        .await
+        .context("timeout reading handshake")?
+        .context("error reading handshake")?;
         let mut encrypted = None;
         let (mut reader, writer): (BoxAsyncReadVectored, BoxAsyncWrite) =
             if &first == crate::mse::BT_HANDSHAKE_PREFIX {
@@ -1303,7 +1339,11 @@ impl Session {
                 )
                 .await
                 .context("timeout during encrypted handshake")??;
-                trace!(?addr, selected = established.selected, "encrypted handshake done");
+                trace!(
+                    ?addr,
+                    selected = established.selected,
+                    "encrypted handshake done"
+                );
                 encrypted = Some(established.selected == crate::mse::CRYPTO_RC4);
                 let reader =
                     crate::mse::MseReader::new(reader, established.prefix, established.read_cipher);
@@ -1459,21 +1499,49 @@ impl Session {
         }
         self.cancellation_token.cancel();
         // this sucks, but hopefully will be enough
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // qbt-rs (upstream #735): pausing queued a write of each torrent's bitfield; wait for
+        // those too (they could take longer than the second on a slow disk), but not forever.
+        let flushed =
+            tokio::time::timeout(Duration::from_secs(5), self.bitv_factory.wait_flushed());
+        let ((), flushed) = tokio::join!(tokio::time::sleep(Duration::from_secs(1)), flushed);
+        if flushed.is_err() {
+            warn!("timed out waiting for the bitfields to be written");
+        }
+    }
+
+    /// qbt-rs: write every running torrent's bitfield (the pieces verified so far) to disk and
+    /// wait for it (at most 5 s), without pausing anything. For when the process may be killed
+    /// soon, e.g. before the computer is shut down. Only does something with session persistence.
+    pub async fn flush_bitfields(&self) {
+        let live = self
+            .with_torrents(|torrents| torrents.filter_map(|(_, t)| t.live()).collect::<Vec<_>>());
+        for torrent in live {
+            torrent.flush_bitv();
+        }
+        if tokio::time::timeout(Duration::from_secs(5), self.bitv_factory.wait_flushed())
+            .await
+            .is_err()
+        {
+            warn!("timed out waiting for the bitfields to be written");
+        }
     }
 
     /// qbt-rs: whether the session's rate limits apply to uTP peers and to peers on the local
     /// network (qBittorrent's "Apply rate limit to µTP protocol" / "to peers on LAN", both on by
     /// default). Per-torrent limits always apply.
     pub fn set_rate_limit_scope(&self, utp: bool, lan: bool) {
-        self.rate_limit_utp.store(utp, std::sync::atomic::Ordering::Relaxed);
-        self.rate_limit_lan.store(lan, std::sync::atomic::Ordering::Relaxed);
+        self.rate_limit_utp
+            .store(utp, std::sync::atomic::Ordering::Relaxed);
+        self.rate_limit_lan
+            .store(lan, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn rate_limit_scope(&self) -> (bool, bool) {
         (
-            self.rate_limit_utp.load(std::sync::atomic::Ordering::Relaxed),
-            self.rate_limit_lan.load(std::sync::atomic::Ordering::Relaxed),
+            self.rate_limit_utp
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.rate_limit_lan
+                .load(std::sync::atomic::Ordering::Relaxed),
         )
     }
 
@@ -1500,17 +1568,28 @@ impl Session {
 
     /// qbt-rs: the client name for extension handshakes; empty (left out) in anonymous mode.
     pub(crate) fn peer_client_name(&self) -> String {
-        if self.anonymous_mode { String::new() } else { self.client_name_and_version.clone() }
+        if self.anonymous_mode {
+            String::new()
+        } else {
+            self.client_name_and_version.clone()
+        }
     }
 
     /// qbt-rs: the HTTP client for web seeds (a generic User-Agent in anonymous mode).
     pub(crate) fn web_seed_client(&self) -> reqwest::Client {
-        if self.anonymous_mode { self.anonymous_reqwest_client.clone() } else { self.reqwest_client.clone() }
+        if self.anonymous_mode {
+            self.anonymous_reqwest_client.clone()
+        } else {
+            self.reqwest_client.clone()
+        }
     }
 
     /// qbt-rs: replaces the blocklist (qBittorrent's IP filter and banned IPs) with these inclusive
     /// ranges, and disconnects connected peers it blocks. Returns how many were disconnected.
-    pub fn set_ip_filter(&self, ranges: impl IntoIterator<Item = std::ops::RangeInclusive<std::net::IpAddr>>) -> usize {
+    pub fn set_ip_filter(
+        &self,
+        ranges: impl IntoIterator<Item = std::ops::RangeInclusive<std::net::IpAddr>>,
+    ) -> usize {
         let (mut v4, mut v6) = (Vec::new(), Vec::new());
         for range in ranges {
             match (*range.start(), *range.end()) {
@@ -1526,7 +1605,10 @@ impl Session {
         let list = Arc::new(IpRanges::new(v4, v6));
         self.blocklist.store(list.clone());
         let lives: Vec<_> = self.with_torrents(|it| it.filter_map(|(_, t)| t.live()).collect());
-        let disconnected: Vec<SocketAddr> = lives.iter().flat_map(|live| live.disconnect_peers(|ip| list.has(ip))).collect();
+        let disconnected: Vec<SocketAddr> = lives
+            .iter()
+            .flat_map(|live| live.disconnect_peers(|ip| list.has(ip)))
+            .collect();
         for addr in &disconnected {
             self.note_blocked_peer(*addr, BlockedPeerKind::Disconnected);
         }
@@ -1566,7 +1648,10 @@ impl Session {
     }
 
     pub fn connection_limits(&self) -> (Option<usize>, Option<usize>) {
-        (self.global_connections.get(), *self.torrent_connections.read())
+        (
+            self.global_connections.get(),
+            *self.torrent_connections.read(),
+        )
     }
 
     /// qbt-rs: upload slots (`None` = unlimited) for the whole session and per torrent;
@@ -1608,7 +1693,11 @@ impl Session {
                         .as_id20()
                         .or_else(|| magnet.as_id32().map(|v2| v2.truncate_for_dht()))
                         .context("magnet link has no info hash")?;
-                    let magnet_v2 = magnet.as_id20().is_none().then(|| magnet.as_id32()).flatten();
+                    let magnet_v2 = magnet
+                        .as_id20()
+                        .is_none()
+                        .then(|| magnet.as_id32())
+                        .flatten();
                     if let Some(so) = magnet.get_select_only() {
                         // Only overwrite opts.only_files if user didn't specify
                         if opts.only_files.is_none() {
@@ -1642,7 +1731,12 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            torrent_from_url(&self.reqwest_client, &url, opts.torrent_file_size_limit).await?
+                            torrent_from_url(
+                                &self.reqwest_client,
+                                &url,
+                                opts.torrent_file_size_limit,
+                            )
+                            .await?
                         }
                         AddTorrent::Url(url) => {
                             bail!(
@@ -1718,13 +1812,19 @@ impl Session {
         // qbt-rs: look for a duplicate first (qBittorrent does), so adding a magnet link of a torrent
         // we already have doesn't fetch its metadata from peers again.
         if !opts.list_only
-            && let Some((id, handle)) = self.db.read().torrents.iter().find_map(|(id, t)| {
-                (t.info_hash() == info_hash).then(|| (*id, t.clone()))
-            })
+            && let Some((id, handle)) = self
+                .db
+                .read()
+                .torrents
+                .iter()
+                .find_map(|(id, t)| (t.info_hash() == info_hash).then(|| (*id, t.clone())))
         {
             if opts.merge_trackers_on_duplicate {
                 let custom = opts.trackers.clone().unwrap_or_default();
-                let custom: Vec<url::Url> = custom.iter().filter_map(|t| url::Url::parse(t).ok()).collect();
+                let custom: Vec<url::Url> = custom
+                    .iter()
+                    .filter_map(|t| url::Url::parse(t).ok())
+                    .collect();
                 self.merge_trackers_into(
                     &handle,
                     trackers.iter().filter(|t| !custom.contains(t)).cloned(),
@@ -1808,10 +1908,13 @@ impl Session {
         let output_folder = match (opts.output_folder, opts.sub_folder) {
             // qbt-rs: no folder of its own means the save path itself (joining an empty path would
             // leave a trailing slash).
-            (None, None) => match content_root_for_layout(&metadata.info, name.as_deref(), opts.content_layout)? {
-                Some(root) => save_root.join(root),
-                None => save_root,
-            },
+            (None, None) => {
+                match content_root_for_layout(&metadata.info, name.as_deref(), opts.content_layout)?
+                {
+                    Some(root) => save_root.join(root),
+                    None => save_root,
+                }
+            }
             (Some(o), None) => PathBuf::from(o),
             (Some(_), Some(_)) => {
                 bail!("you can't provide both output_folder and sub_folder")
@@ -1841,8 +1944,8 @@ impl Session {
         } else if let Some(p) = self.persistence.as_ref() {
             // qbt-rs modification: `p.next_id()` is "largest persisted id + 1", so two adds running
             // concurrently (before the first one is persisted) used to get the same id, and the
-            // second one was wrongly reported as `AlreadyManaged` because of the `*eid == id` check
-            // below. Allocate from the atomic counter instead, never going below the persisted value.
+            // second one was wrongly reported as `AlreadyManaged` because of an `*eid == id` check
+            // below (now an error). Allocate from the atomic counter instead, never going below the persisted value.
             let persisted_next = p.next_id().await?;
             self.next_id.fetch_max(persisted_next, Ordering::Relaxed);
             self.next_id.fetch_add(1, Ordering::Relaxed)
@@ -1856,13 +1959,22 @@ impl Session {
         let (managed_torrent, metadata) = {
             let mut g = self.db.write();
             if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
-                if t.info_hash() == info_hash || *eid == id {
+                if t.info_hash() == info_hash {
                     Some((*eid, t.clone()))
                 } else {
                     None
                 }
             }) {
                 return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
+            }
+            // qbt-rs, from upstream 582a0d9c: an id used by a different torrent is an error, not
+            // "already managed" with the other torrent's handle (the add would look successful
+            // although the torrent was never added).
+            if let Some(existing) = g.torrents.get(&id) {
+                bail!(
+                    "torrent id {id} is already used by a different torrent {:?}",
+                    existing.info_hash()
+                );
             }
 
             let span = debug_span!(parent: self.rs(), "torrent", id);
@@ -2025,6 +2137,20 @@ impl Session {
             }
         }
 
+        // qbt-rs: the part file (what files nobody wanted held of shared pieces) goes either
+        // way: qBittorrent removes it with lt::session::delete_partfile when files are kept too.
+        let part_file = removed
+            .output_folder()
+            .join(crate::storage::filesystem::part_file_name(
+                &removed.info_hash(),
+            ));
+        match std::fs::remove_file(&part_file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                warn!(?id, "error removing {part_file:?}: {e:#}")
+            }
+            _ => {}
+        }
+
         match (storage, delete_files) {
             (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),
             (Ok(storage), true) => {
@@ -2033,11 +2159,7 @@ impl Session {
                 if removed.output_folder() != self.output_folder
                     && let Err(e) = storage.remove_directory_if_empty(Path::new(""))
                 {
-                    warn!(
-                        ?id,
-                        "error removing {:?}: {e:#}",
-                        removed.output_folder()
-                    )
+                    warn!(?id, "error removing {:?}: {e:#}", removed.output_folder())
                 }
             }
             (_, false) => {
@@ -2217,7 +2339,10 @@ impl Session {
         web_seeds: impl IntoIterator<Item = url::Url>,
         new_source_private: bool,
     ) -> bool {
-        let private = new_source_private || handle.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        let private = new_source_private
+            || handle
+                .with_metadata(|m| m.info.info().private)
+                .unwrap_or(false);
         if private {
             return false;
         }
@@ -2230,7 +2355,11 @@ impl Session {
         true
     }
 
-    pub fn set_trackers(self: &Arc<Self>, handle: &ManagedTorrentHandle, urls: impl IntoIterator<Item = url::Url>) {
+    pub fn set_trackers(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        urls: impl IntoIterator<Item = url::Url>,
+    ) {
         let statuses = handle.shared().tracker_statuses.clone();
         let new: HashSet<url::Url> = urls.into_iter().collect();
         let (added, removed) = {
@@ -2253,42 +2382,68 @@ impl Session {
             return;
         }
         // A running tracker stream picks them up; otherwise (no stream, or stopped) start one.
-        let not_taken: Vec<url::Url> = added.into_iter().filter(|url| !statuses.add(url.clone())).collect();
+        let not_taken: Vec<url::Url> = added
+            .into_iter()
+            .filter(|url| !statuses.add(url.clone()))
+            .collect();
         if not_taken.is_empty() {
             return;
         }
         let Some(live) = handle.live() else {
             return; // they are in the list and start with the torrent
         };
-        let is_private = handle.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        let is_private = handle
+            .with_metadata(|m| m.info.info().private)
+            .unwrap_or(false);
         let Some(stream) = TrackerComms::start(
             handle.info_hash(),
             self.peer_id,
             not_taken.into_iter().collect(),
-            Box::new(PeerRxTorrentInfo { info_hash: handle.info_hash(), session: self.clone() }),
+            Box::new(PeerRxTorrentInfo {
+                info_hash: handle.info_hash(),
+                session: self.clone(),
+            }),
             handle.shared().options.force_tracker_interval,
             self.announce_port().unwrap_or(4240),
-            if self.anonymous_mode && !is_private { self.anonymous_reqwest_client.clone() } else { self.reqwest_client.clone() },
+            if self.anonymous_mode && !is_private {
+                self.anonymous_reqwest_client.clone()
+            } else {
+                self.reqwest_client.clone()
+            },
             self.udp_tracker_client.clone(),
             statuses,
         ) else {
             return;
         };
         // Feed the peers into the running torrent; stop when it stops.
-        self.feed_live(handle, &live, stream, crate::peer_source::FROM_TRACKER, "added_trackers");
+        self.feed_live(
+            handle,
+            &live,
+            stream,
+            crate::peer_source::FROM_TRACKER,
+            "added_trackers",
+        );
     }
 
     /// qbt-rs: turn DHT, PeX and LSD on or off for one torrent (qBittorrent's "Disable DHT / PeX /
     /// LSD for this torrent"). Turning one off stops using it (a running DHT or LSD lookup ends at
     /// its next peer); turning DHT or LSD back on while the torrent runs starts a new lookup.
     /// Private torrents never use them.
-    pub fn set_peer_discovery(self: &Arc<Self>, handle: &ManagedTorrentHandle, dht: bool, pex: bool, lsd: bool) {
+    pub fn set_peer_discovery(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        dht: bool,
+        pex: bool,
+        lsd: bool,
+    ) {
         use crate::peer_source::{FROM_DHT, FROM_LSD, FROM_PEX};
         let sources = handle.shared().peer_sources.clone();
         let before = sources.disabled();
         let off = |on: bool, bit: u8| if on { 0 } else { bit };
         sources.set_disabled(off(dht, FROM_DHT) | off(pex, FROM_PEX) | off(lsd, FROM_LSD));
-        let is_private = handle.with_metadata(|m| m.info.info().private).unwrap_or(true);
+        let is_private = handle
+            .with_metadata(|m| m.info.info().private)
+            .unwrap_or(true);
         let Some(live) = handle.live().filter(|_| !is_private) else {
             return;
         };
@@ -2301,14 +2456,20 @@ impl Session {
             && before & FROM_DHT != 0
             && let Some(d) = self.dht.as_ref()
         {
-            let stream = d.get_peers(info_hash, self.announce_port).take_while(still_on(FROM_DHT)).boxed();
+            let stream = d
+                .get_peers(info_hash, self.announce_port)
+                .take_while(still_on(FROM_DHT))
+                .boxed();
             self.feed_live(handle, &live, stream, FROM_DHT, "dht_turned_on");
         }
         if lsd
             && before & FROM_LSD != 0
             && let Some(l) = self.lsd.as_ref()
         {
-            let stream = l.announce(info_hash, self.announce_port).take_while(still_on(FROM_LSD)).boxed();
+            let stream = l
+                .announce(info_hash, self.announce_port)
+                .take_while(still_on(FROM_LSD))
+                .boxed();
             self.feed_live(handle, &live, stream, FROM_LSD, "lsd_turned_on");
         }
     }
@@ -2324,16 +2485,20 @@ impl Session {
     ) {
         let sources = handle.shared().peer_sources.clone();
         let live = Arc::downgrade(live);
-        self.spawn(debug_span!(parent: handle.shared().span.clone(), "feed_live", name), name, async move {
-            while let Some(addr) = stream.next().await {
-                sources.mark(addr, source);
-                let Some(live) = live.upgrade() else { break };
-                if live.add_peer_if_not_seen(addr).is_err() {
-                    break;
+        self.spawn(
+            debug_span!(parent: handle.shared().span.clone(), "feed_live", name),
+            name,
+            async move {
+                while let Some(addr) = stream.next().await {
+                    sources.mark(addr, source);
+                    let Some(live) = live.upgrade() else { break };
+                    if live.add_peer_if_not_seen(addr).is_err() {
+                        break;
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            },
+        );
     }
 
     /// qbt-rs: reannounce to these trackers only (qBittorrent's "Force reannounce to selected").
@@ -2348,7 +2513,9 @@ impl Session {
             return;
         };
         handle.shared().tracker_statuses.reannounce();
-        let is_private = handle.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        let is_private = handle
+            .with_metadata(|m| m.info.info().private)
+            .unwrap_or(false);
         let Some(dht) = self.dht.clone().filter(|_| !is_private) else {
             return;
         };
@@ -2419,13 +2586,17 @@ impl Session {
                     .iter()
                     .map(|n| n.apply(&f.relative_filename))
             })
+            .chain(std::iter::once(PathBuf::from(
+                crate::storage::filesystem::part_file_name(&handle.info_hash()),
+            )))
             .collect();
         let (from, to) = (old_folder.clone(), new_folder.clone());
         let remove_root = subfolder.is_some();
-        let moved = tokio::task::spawn_blocking(move || move_files(&from, &to, &files, remove_root))
-            .await
-            .context("file move task panicked")
-            .and_then(|r| r);
+        let moved =
+            tokio::task::spawn_blocking(move || move_files(&from, &to, &files, remove_root))
+                .await
+                .context("file move task panicked")
+                .and_then(|r| r);
         if moved.is_ok() {
             handle.set_output_folder(new_folder);
         }
@@ -2662,7 +2833,12 @@ fn move_files(from: &Path, to: &Path, files: &[PathBuf], remove_root: bool) -> a
     // Remove directories left empty under the old folder, deepest first.
     let mut dirs: Vec<PathBuf> = files
         .iter()
-        .flat_map(|rel| rel.ancestors().skip(1).filter(|p| *p != Path::new("")).map(|p| from.join(p)))
+        .flat_map(|rel| {
+            rel.ancestors()
+                .skip(1)
+                .filter(|p| *p != Path::new(""))
+                .map(|p| from.join(p))
+        })
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -2759,6 +2935,12 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
 
         tracker_comms::TrackerCommsStats {
             downloaded_bytes: stats.progress_bytes,
+            // qbt-rs (upstream issue #793): announce what we received, not what we have.
+            fetched_bytes: stats
+                .live
+                .as_ref()
+                .map(|l| l.snapshot.fetched_bytes)
+                .unwrap_or(0),
             total_bytes: stats.total_bytes,
             uploaded_bytes: stats.uploaded_bytes,
             torrent_state: match stats.state {
@@ -2810,8 +2992,12 @@ mod tests {
         let parsed = torrent_from_bytes(&orig_full_torrent[..]).unwrap();
         let parsed_trackers = get_trackers(&parsed);
 
-        let generated_torrent =
-            torrent_file_from_info_bytes(parsed.info.raw_bytes.as_ref(), &parsed_trackers, &Vec::new()).unwrap();
+        let generated_torrent = torrent_file_from_info_bytes(
+            parsed.info.raw_bytes.as_ref(),
+            &parsed_trackers,
+            &Vec::new(),
+        )
+        .unwrap();
         let generated_parsed = torrent_from_bytes(generated_torrent.as_ref()).unwrap();
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);

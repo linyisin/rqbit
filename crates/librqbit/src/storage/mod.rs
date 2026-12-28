@@ -2,6 +2,8 @@
 //   - FileNaming, TorrentStorage::set_file_naming() and TorrentStorage::preallocate():
 //     qBittorrent's ".!qB" extension for incomplete files, ".unwanted" folder for files not
 //     downloaded, and preallocation of disk space.
+//   - 2026-12-29: TorrentStorage::set_file_wanted(): files the user didn't select aren't
+//     created; their share of pieces that other files need goes to a part file instead.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 //! Storage engine for torrent data.
@@ -277,6 +279,15 @@ pub trait TorrentStorage: Send + Sync {
     /// qbt-rs: like ensure_file_length(), but also reserve the disk space for the whole file
     /// (qBittorrent's "Pre-allocate disk space for all files", libtorrent's
     /// storage_mode_allocate). Storages that can't reserve space just set the length.
+    /// qbt-rs: whether the user wants the file. A file nobody wants isn't created on disk:
+    /// what pieces shared with wanted files hold of it is kept elsewhere (the filesystem
+    /// storage keeps it in a part file, like libtorrent), and moves into the file when it is
+    /// wanted again. Called for every file before the first read, and whenever the
+    /// selection changes. Storages without such files ignore it.
+    fn set_file_wanted(&self, _file_id: usize, _wanted: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
         self.ensure_file_length(file_id, length)
     }
@@ -330,6 +341,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn set_file_naming(&self, file_id: usize, naming: FileNaming) -> anyhow::Result<()> {
         (**self).set_file_naming(file_id, naming)
+    }
+
+    fn set_file_wanted(&self, file_id: usize, wanted: bool) -> anyhow::Result<()> {
+        (**self).set_file_wanted(file_id, wanted)
     }
 
     fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {

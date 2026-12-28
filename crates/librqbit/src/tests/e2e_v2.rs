@@ -46,7 +46,10 @@ fn sha256(parts: &[&[u8]]) -> Hash {
 
 /// The root of a file's tree, without any shortcut: all leaves, zero-padded to a power of two.
 fn file_root(data: &[u8]) -> Hash {
-    let mut layer: Vec<Hash> = data.chunks(BLOCK_SIZE as usize).map(|b| sha256(&[b])).collect();
+    let mut layer: Vec<Hash> = data
+        .chunks(BLOCK_SIZE as usize)
+        .map(|b| sha256(&[b]))
+        .collect();
     layer.resize(layer.len().next_power_of_two(), ZERO);
     while layer.len() > 1 {
         layer = layer.chunks(2).map(|p| sha256(&[&p[0], &p[1]])).collect();
@@ -59,8 +62,10 @@ fn piece_layer(data: &[u8]) -> Vec<u8> {
     let blocks_per_piece = (PIECE_LENGTH / BLOCK_SIZE) as usize;
     data.chunks(PIECE_LENGTH as usize)
         .flat_map(|piece| {
-            let mut leaves: Vec<Hash> =
-                piece.chunks(BLOCK_SIZE as usize).map(|b| sha256(&[b])).collect();
+            let mut leaves: Vec<Hash> = piece
+                .chunks(BLOCK_SIZE as usize)
+                .map(|b| sha256(&[b]))
+                .collect();
             leaves.resize(blocks_per_piece, ZERO);
             while leaves.len() > 1 {
                 leaves = leaves.chunks(2).map(|p| sha256(&[&p[0], &p[1]])).collect();
@@ -161,13 +166,17 @@ fn write_files(dir: &Path, files: &[(&str, Vec<u8>)]) {
     }
 }
 
-async fn wait_live_and_finished(handle: &crate::torrent_state::ManagedTorrentHandle) -> anyhow::Result<()> {
+async fn wait_live_and_finished(
+    handle: &crate::torrent_state::ManagedTorrentHandle,
+) -> anyhow::Result<()> {
     timeout(Duration::from_secs(30), async {
         loop {
             let done = handle.with_state(|s| match s {
                 ManagedTorrentState::Initializing(_) => Ok(false),
                 ManagedTorrentState::Live(l) if l.is_finished() => Ok(true),
-                ManagedTorrentState::Live(_) => bail!("seeder is live but doesn't have every piece"),
+                ManagedTorrentState::Live(_) => {
+                    bail!("seeder is live but doesn't have every piece")
+                }
                 ManagedTorrentState::Error(e) => bail!("seeder error: {e:#}"),
                 _ => bail!("unexpected state"),
             })?;
@@ -233,7 +242,14 @@ async fn e2e_v2_only_torrent() -> anyhow::Result<()> {
         .context("into_handle()")?;
     wait_live_and_finished(&seeder_handle).await?;
     assert_eq!(
-        seeder_handle.metadata.load().as_ref().unwrap().info_hash_v2.unwrap().0,
+        seeder_handle
+            .metadata
+            .load()
+            .as_ref()
+            .unwrap()
+            .info_hash_v2
+            .unwrap()
+            .0,
         torrent.info_hash_v2
     );
     let seeder_addr = seeder.listen_addr().context("seeder listen_addr")?;
@@ -270,10 +286,13 @@ async fn e2e_v2_only_torrent() -> anyhow::Result<()> {
         .await?
         .into_handle()
         .context("into_handle()")?;
-    timeout(Duration::from_secs(45), client_handle.wait_until_completed())
-        .await
-        .context("timeout waiting for the download")?
-        .context("download error")?;
+    timeout(
+        Duration::from_secs(45),
+        client_handle.wait_until_completed(),
+    )
+    .await
+    .context("timeout waiting for the download")?
+    .context("download error")?;
 
     for (name, data) in &torrent.files {
         if data.is_empty() {
@@ -299,7 +318,10 @@ async fn e2e_v2_only_torrent() -> anyhow::Result<()> {
         },
     )
     .await?;
-    let magnet = format!("magnet:?xt=urn:btmh:1220{}&dn=v2", hex::encode(torrent.info_hash_v2));
+    let magnet = format!(
+        "magnet:?xt=urn:btmh:1220{}&dn=v2",
+        hex::encode(torrent.info_hash_v2)
+    );
     let magnet_handle = timeout(
         Duration::from_secs(30),
         magnet_client.add_torrent(
@@ -315,13 +337,20 @@ async fn e2e_v2_only_torrent() -> anyhow::Result<()> {
     .context("timeout resolving the v2 magnet")??
     .into_handle()
     .context("into_handle()")?;
-    timeout(Duration::from_secs(45), magnet_handle.wait_until_completed())
-        .await
-        .context("timeout waiting for the magnet download")?
-        .context("magnet download error")?;
+    timeout(
+        Duration::from_secs(45),
+        magnet_handle.wait_until_completed(),
+    )
+    .await
+    .context("timeout waiting for the magnet download")?
+    .context("magnet download error")?;
     for (name, data) in &torrent.files {
         if !data.is_empty() {
-            assert_eq!(&std::fs::read(magnet_dir.join(name))?, data, "magnet: {name}");
+            assert_eq!(
+                &std::fs::read(magnet_dir.join(name))?,
+                data,
+                "magnet: {name}"
+            );
         }
     }
 
@@ -368,7 +397,10 @@ async fn e2e_v2_only_torrent() -> anyhow::Result<()> {
     .map(|stats| {
         // a.bin 3 + b.bin 1 + z.bin 3 pieces of which one is broken.
         let total = stats.total_bytes;
-        assert!(stats.progress_bytes < total, "the broken piece must be missing");
+        assert!(
+            stats.progress_bytes < total,
+            "the broken piece must be missing"
+        );
         assert_eq!(total - stats.progress_bytes, u64::from(PIECE_LENGTH));
     })
     .context("timeout checking the corrupted copy")?;
@@ -410,7 +442,10 @@ async fn check_hash_requests(seeder: SocketAddr, torrent: &V2Torrent) -> anyhow:
     stream.write_all(&buf[..len]).await?;
     stream.read_exact(&mut buf).await?;
     let (theirs, _) = Handshake::deserialize(&buf).context("seeder handshake")?;
-    assert_eq!(theirs.info_hash, info_hash, "the seeder answers with the truncated v2 hash");
+    assert_eq!(
+        theirs.info_hash, info_hash,
+        "the seeder answers with the truncated v2 hash"
+    );
 
     let a = &torrent.files[0].1;
     let root = file_root(a);
@@ -434,7 +469,11 @@ async fn check_hash_requests(seeder: SocketAddr, torrent: &V2Torrent) -> anyhow:
     assert_eq!(hashes, expected);
 
     // Block hashes would need reading the data: rejected.
-    let request = HashRequest { base: 0, count: 2, ..request };
+    let request = HashRequest {
+        base: 0,
+        count: 2,
+        ..request
+    };
     let n = Message::HashRequest(request).serialize(&mut out, &Default::default)?;
     stream.write_all(&out[..n]).await?;
     let (ok, echoed, _) = hash_answer(&mut stream).await?;
@@ -455,7 +494,13 @@ async fn test_e2e_created_v2_and_hybrid_torrents() -> anyhow::Result<()> {
     let root = dir.path().join("content");
     std::fs::create_dir_all(root.join("sub")).unwrap();
     let data = |n: usize, seed: u32| -> Vec<u8> {
-        (0..u32::try_from(n).unwrap()).map(|i| i.wrapping_mul(2_246_822_519).wrapping_add(seed).to_le_bytes()[1]).collect()
+        (0..u32::try_from(n).unwrap())
+            .map(|i| {
+                i.wrapping_mul(2_246_822_519)
+                    .wrapping_add(seed)
+                    .to_le_bytes()[1]
+            })
+            .collect()
     };
     std::fs::write(root.join("a.bin"), data(5 * BLOCK_SIZE as usize + 123, 1)).unwrap();
     std::fs::write(root.join("sub/b.bin"), data(1000, 2)).unwrap();
@@ -464,7 +509,11 @@ async fn test_e2e_created_v2_and_hybrid_torrents() -> anyhow::Result<()> {
     for format in [TorrentFormat::V2, TorrentFormat::Hybrid] {
         let created = create_torrent_file(
             &root,
-            &TorrentCreatorOptions { format, piece_length: Some(PIECE_LENGTH), ..Default::default() },
+            &TorrentCreatorOptions {
+                format,
+                piece_length: Some(PIECE_LENGTH),
+                ..Default::default()
+            },
             &AtomicU64::new(0),
             &AtomicBool::new(false),
         )?;
@@ -496,7 +545,9 @@ async fn test_e2e_created_v2_and_hybrid_torrents() -> anyhow::Result<()> {
             .await?
             .into_handle()
             .context("into_handle()")?;
-        wait_live_and_finished(&handle).await.with_context(|| format!("{format:?}"))?;
+        wait_live_and_finished(&handle)
+            .await
+            .with_context(|| format!("{format:?}"))?;
 
         if format == TorrentFormat::Hybrid {
             let v2 = Id20::from_bytes(&created.info_hash_v2.unwrap().0[..20])?;
@@ -507,7 +558,10 @@ async fn test_e2e_created_v2_and_hybrid_torrents() -> anyhow::Result<()> {
             stream.write_all(&buf[..len]).await?;
             timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await??;
             let (theirs, _) = Handshake::deserialize(&buf).context("seeder handshake")?;
-            assert_eq!(theirs.info_hash, v2, "a hybrid torrent answers with the hash the peer used");
+            assert_eq!(
+                theirs.info_hash, v2,
+                "a hybrid torrent answers with the hash the peer used"
+            );
         }
         session.stop().await;
     }

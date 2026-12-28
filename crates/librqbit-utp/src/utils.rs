@@ -1,3 +1,6 @@
+// Modified by qbt-rs (2026-12-28): one test spells out the empty slice type, which
+// newer dependencies made ambiguous; a nested if is collapsed (clippy).
+
 use std::{cmp::Ordering, task::Waker};
 
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
@@ -78,10 +81,10 @@ impl<Msg> DropGuardSendBeforeDeath<Msg> {
 
 impl<Msg> Drop for DropGuardSendBeforeDeath<Msg> {
     fn drop(&mut self) {
-        if let Some(msg) = self.msg.take() {
-            if let Some(tx) = self.tx.upgrade() {
-                let _ = tx.send(msg);
-            }
+        if let Some(msg) = self.msg.take()
+            && let Some(tx) = self.tx.upgrade()
+        {
+            let _ = tx.send(msg);
         }
     }
 }
@@ -167,7 +170,8 @@ mod tests {
     fn test_prepare_2_ioslices() {
         // Test empty request
         let result = prepare_2_ioslices(&[1, 2, 3], &[4, 5, 6], 0, 0).unwrap();
-        assert_eq!(result, [&[][..], &[][..]]);
+        let empty: &[u8] = &[];
+        assert_eq!(result, [empty, empty]);
 
         // Test single slice scenarios
         let result = prepare_2_ioslices(&[1, 2, 3], &[4, 5, 6], 0, 2).unwrap();

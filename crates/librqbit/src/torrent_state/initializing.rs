@@ -1,6 +1,8 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: after the check, the
 // files get the names DiskOptions asks for (".!qB" extension, ".unwanted" folder) and are
 // preallocated if it says so.
+// 2026-12-29: before anything is read, the storage is told which files are wanted (files that
+// aren't are never created; see TorrentStorage::set_file_wanted()).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -193,6 +195,20 @@ impl TorrentStateInitializing {
 
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
         let id: TorrentIdOrHash = self.shared.info_hash.into();
+        // qbt-rs: before anything is read: where the data of files nobody wants is.
+        for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
+            if fi.attrs.padding {
+                continue;
+            }
+            let wanted = self
+                .only_files
+                .as_ref()
+                .map(|o| o.contains(&idx))
+                .unwrap_or(true);
+            if let Err(e) = self.files.set_file_wanted(idx, wanted) {
+                warn!(id=?self.shared.id, file=?fi.relative_filename, "error setting file wanted: {e:#}");
+            }
+        }
         let bitv_factory = self
             .shared
             .session

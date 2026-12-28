@@ -22,10 +22,17 @@ async fn trackers_after_add(private: bool) -> anyhow::Result<Vec<String>> {
         trackers: vec![vec!["http://own.example/announce".into()]],
         ..Default::default()
     };
-    let created = create_torrent_file(&file, &options, &AtomicU64::new(0), &AtomicBool::new(false))?;
+    let created =
+        create_torrent_file(&file, &options, &AtomicU64::new(0), &AtomicBool::new(false))?;
     let session = Session::new_with_opts(
         dir.path().to_owned(),
-        SessionOptions { dht: None, persistence: None, listen: None, disable_local_service_discovery: true, ..Default::default() },
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            ..Default::default()
+        },
     )
     .await?;
     let handle = session
@@ -41,7 +48,13 @@ async fn trackers_after_add(private: bool) -> anyhow::Result<Vec<String>> {
         .await?
         .into_handle()
         .context("handle")?;
-    let mut trackers: Vec<String> = handle.shared().trackers.read().iter().map(|u| u.to_string()).collect();
+    let mut trackers: Vec<String> = handle
+        .shared()
+        .trackers
+        .read()
+        .iter()
+        .map(|u| u.to_string())
+        .collect();
     trackers.sort();
     session.stop().await;
     Ok(trackers)
@@ -51,8 +64,15 @@ async fn trackers_after_add(private: bool) -> anyhow::Result<Vec<String>> {
 async fn test_custom_trackers_public_and_private() -> anyhow::Result<()> {
     assert_eq!(
         trackers_after_add(false).await?,
-        vec!["http://own.example/announce", "udp://extra.example:1337/announce"]
+        vec![
+            "http://own.example/announce",
+            "udp://extra.example:1337/announce"
+        ]
     );
-    assert_eq!(trackers_after_add(true).await?, vec!["http://own.example/announce"], "private: only its own tracker");
+    assert_eq!(
+        trackers_after_add(true).await?,
+        vec!["http://own.example/announce"],
+        "private: only its own tracker"
+    );
     Ok(())
 }

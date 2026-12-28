@@ -137,7 +137,10 @@ fn list_files(root: &Path, ignore_dotfiles: bool) -> anyhow::Result<Vec<InputFil
         if !entry.file_type().is_file() {
             continue;
         }
-        let rel = entry.path().strip_prefix(root).context("internal error, can't strip prefix")?;
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .context("internal error, can't strip prefix")?;
         let components = rel
             .components()
             .map(|c| {
@@ -147,8 +150,15 @@ fn list_files(root: &Path, ignore_dotfiles: bool) -> anyhow::Result<Vec<InputFil
                     .with_context(|| format!("file name {:?} is not valid UTF-8", entry.path()))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let len = entry.metadata().with_context(|| format!("error reading {:?}", entry.path()))?.len();
-        files.push(InputFile { components, disk: entry.path().to_owned(), len });
+        let len = entry
+            .metadata()
+            .with_context(|| format!("error reading {:?}", entry.path()))?
+            .len();
+        files.push(InputFile {
+            components,
+            disk: entry.path().to_owned(),
+            len,
+        });
     }
     // BEP 52 file trees are sorted; libtorrent sorts the v1 file list the same way.
     files.sort_by(|a, b| a.components.cmp(&b.components));
@@ -199,7 +209,12 @@ impl B {
 }
 
 fn dict(entries: Vec<(&str, B)>) -> B {
-    B::Dict(entries.into_iter().map(|(k, v)| (k.as_bytes().to_vec(), v)).collect())
+    B::Dict(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v))
+            .collect(),
+    )
 }
 
 /// v1 piece hashing over the whole (padded) byte stream.
@@ -212,7 +227,12 @@ struct V1Hasher {
 
 impl V1Hasher {
     fn new(piece_length: u32) -> Self {
-        V1Hasher { piece_length: piece_length.into(), filled: 0, hasher: sha1w::Sha1::new(), pieces: Vec::new() }
+        V1Hasher {
+            piece_length: piece_length.into(),
+            filled: 0,
+            hasher: sha1w::Sha1::new(),
+            pieces: Vec::new(),
+        }
     }
 
     fn feed(&mut self, mut data: &[u8]) {
@@ -257,7 +277,10 @@ struct V2File {
 
 fn v2_file_hashes(leaves: &[Hash], piece_length: u32) -> V2File {
     if leaves.is_empty() {
-        return V2File { root: None, piece_layer: None };
+        return V2File {
+            root: None,
+            piece_layer: None,
+        };
     }
     let per_piece = (piece_length / BLOCK_SIZE) as usize;
     let root = merkle_root(leaves, num_leafs(leaves.len() as u64), ZERO);
@@ -267,7 +290,10 @@ fn v2_file_hashes(leaves: &[Hash], piece_length: u32) -> V2File {
             .flat_map(|chunk| merkle_root(chunk, per_piece as u64, ZERO))
             .collect()
     });
-    V2File { root: Some(root), piece_layer }
+    V2File {
+        root: Some(root),
+        piece_layer,
+    }
 }
 
 /// Creates a torrent from a file or a folder. Blocking (reads every file); run it in a blocking
@@ -286,7 +312,11 @@ pub fn create_torrent_file(
         .with_context(|| format!("cannot determine the name of {path:?}"))?
         .to_owned();
     let files = if single_file {
-        vec![InputFile { components: vec![name.clone()], disk: path.to_owned(), len: meta.len() }]
+        vec![InputFile {
+            components: vec![name.clone()],
+            disk: path.to_owned(),
+            len: meta.len(),
+        }]
     } else {
         list_files(path, options.ignore_dotfiles)?
     };
@@ -294,7 +324,9 @@ pub fn create_torrent_file(
         bail!("there are no files to put in the torrent");
     }
     let total_size: u64 = files.iter().map(|f| f.len).sum();
-    let piece_length = options.piece_length.unwrap_or_else(|| auto_piece_length(total_size));
+    let piece_length = options
+        .piece_length
+        .unwrap_or_else(|| auto_piece_length(total_size));
     if piece_length < BLOCK_SIZE || !piece_length.is_multiple_of(BLOCK_SIZE) {
         bail!("piece size must be a multiple of 16 KiB");
     }
@@ -321,12 +353,16 @@ pub fn create_torrent_file(
             v1_files.push(dict(vec![
                 ("attr", B::str("p")),
                 ("length", B::Int(pad as i64)),
-                ("path", B::List(vec![B::str(".pad"), B::str(&pad.to_string())])),
+                (
+                    "path",
+                    B::List(vec![B::str(".pad"), B::str(&pad.to_string())]),
+                ),
             ]));
             offset += pad;
         }
         let mut reader = std::io::BufReader::new(
-            std::fs::File::open(&file.disk).with_context(|| format!("error opening {:?}", file.disk))?,
+            std::fs::File::open(&file.disk)
+                .with_context(|| format!("error opening {:?}", file.disk))?,
         );
         let mut leaves: Vec<Hash> = Vec::new();
         let mut read_total = 0u64;
@@ -337,7 +373,9 @@ pub fn create_torrent_file(
             // Fill a whole block (a v2 leaf) unless the file ends.
             let mut filled = 0;
             while filled < buf.len() {
-                let n = reader.read(&mut buf[filled..]).with_context(|| format!("error reading {:?}", file.disk))?;
+                let n = reader
+                    .read(&mut buf[filled..])
+                    .with_context(|| format!("error reading {:?}", file.disk))?;
                 if n == 0 {
                     break;
                 }
@@ -365,7 +403,10 @@ pub fn create_torrent_file(
         offset += file.len;
         v1_files.push(dict(vec![
             ("length", B::Int(file.len as i64)),
-            ("path", B::List(file.components.iter().map(|c| B::str(c)).collect())),
+            (
+                "path",
+                B::List(file.components.iter().map(|c| B::str(c)).collect()),
+            ),
         ]));
         if with_v2 {
             v2_files.push(v2_file_hashes(&leaves, piece_length));
@@ -407,7 +448,11 @@ pub fn create_torrent_file(
             node.1 = Some(dict(leaf));
         }
         fn to_b(node: Node) -> B {
-            let mut d: BTreeMap<Vec<u8>, B> = node.0.into_iter().map(|(k, v)| (k.into_bytes(), to_b(v))).collect();
+            let mut d: BTreeMap<Vec<u8>, B> = node
+                .0
+                .into_iter()
+                .map(|(k, v)| (k.into_bytes(), to_b(v)))
+                .collect();
             if let Some(file) = node.1 {
                 d.insert(Vec::new(), file);
             }
@@ -435,7 +480,12 @@ pub fn create_torrent_file(
     let tiers: Vec<Vec<String>> = options
         .trackers
         .iter()
-        .map(|tier| tier.iter().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect::<Vec<_>>())
+        .map(|tier| {
+            tier.iter()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        })
         .filter(|tier| !tier.is_empty())
         .collect();
     let mut outer: Vec<(&str, B)> = vec![("info", B::Raw(info_bytes))];
@@ -444,12 +494,22 @@ pub fn create_torrent_file(
         if tiers.len() > 1 || tiers[0].len() > 1 {
             outer.push((
                 "announce-list",
-                B::List(tiers.iter().map(|t| B::List(t.iter().map(|u| B::str(u)).collect())).collect()),
+                B::List(
+                    tiers
+                        .iter()
+                        .map(|t| B::List(t.iter().map(|u| B::str(u)).collect()))
+                        .collect(),
+                ),
             ));
         }
     }
-    let seeds: Vec<B> =
-        options.web_seeds.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(B::str).collect();
+    let seeds: Vec<B> = options
+        .web_seeds
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(B::str)
+        .collect();
     if !seeds.is_empty() {
         outer.push(("url-list", B::List(seeds)));
     }
@@ -505,7 +565,13 @@ mod tests {
     fn sample_dir(root: &Path) {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         let data = |n: usize, seed: u32| -> Vec<u8> {
-            (0..u32::try_from(n).unwrap()).map(|i| i.wrapping_mul(2_654_435_761).wrapping_add(seed).to_le_bytes()[1]).collect()
+            (0..u32::try_from(n).unwrap())
+                .map(|i| {
+                    i.wrapping_mul(2_654_435_761)
+                        .wrapping_add(seed)
+                        .to_le_bytes()[1]
+                })
+                .collect()
         };
         std::fs::write(root.join("a.bin"), data(70_000, 1)).unwrap();
         std::fs::write(root.join("sub/b.bin"), data(5_000, 2)).unwrap();
@@ -517,7 +583,10 @@ mod tests {
         let options = TorrentCreatorOptions {
             format,
             piece_length: Some(32 * 1024),
-            trackers: vec![vec!["http://t1/announce".into()], vec!["udp://t2:1/announce".into()]],
+            trackers: vec![
+                vec!["http://t1/announce".into()],
+                vec!["udp://t2:1/announce".into()],
+            ],
             web_seeds: vec!["http://seed.example/".into()],
             comment: Some("說明".into()),
             source: Some("SRC".into()),
@@ -556,14 +625,22 @@ mod tests {
                     assert_eq!(parsed.info_hash_v2, created.info_hash_v2);
                     assert_eq!(parsed.info.data.meta_version, Some(2));
                     // The v2 hashes (file tree + piece layers) must validate.
-                    torrent_from_bytes(&created.bytes).unwrap().info.data.validate().unwrap();
+                    torrent_from_bytes(&created.bytes)
+                        .unwrap()
+                        .info
+                        .data
+                        .validate()
+                        .unwrap();
                 }
             }
             if format == TorrentFormat::Hybrid {
                 assert_eq!(Some(parsed.info_hash), created.info_hash_v1);
                 // a.bin (70000) is padded to 96 KiB before the next non-empty file.
                 let files = parsed.info.data.files.as_ref().unwrap();
-                let pad = files.iter().find(|f| f.attr.as_ref().is_some_and(|a| a.as_ref() == b"p")).unwrap();
+                let pad = files
+                    .iter()
+                    .find(|f| f.attr.as_ref().is_some_and(|a| a.as_ref() == b"p"))
+                    .unwrap();
                 assert_eq!(pad.length, 3 * 32 * 1024 - 70_000);
                 assert_eq!(created.piece_count, 4);
             }
@@ -579,14 +656,34 @@ mod tests {
     #[test]
     #[ignore]
     fn write_torrents_for_interop() {
-        let (Ok(src), Ok(out)) = (std::env::var("QBT_CREATOR_SRC"), std::env::var("QBT_CREATOR_OUT")) else {
+        let (Ok(src), Ok(out)) = (
+            std::env::var("QBT_CREATOR_SRC"),
+            std::env::var("QBT_CREATOR_OUT"),
+        ) else {
             return;
         };
-        for (format, name) in [(TorrentFormat::V1, "v1"), (TorrentFormat::V2, "v2"), (TorrentFormat::Hybrid, "hybrid")] {
-            let options = TorrentCreatorOptions { format, piece_length: Some(32 * 1024), ..Default::default() };
-            let created =
-                create_torrent_file(Path::new(&src), &options, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
-            std::fs::write(Path::new(&out).join(format!("{name}.torrent")), &created.bytes).unwrap();
+        for (format, name) in [
+            (TorrentFormat::V1, "v1"),
+            (TorrentFormat::V2, "v2"),
+            (TorrentFormat::Hybrid, "hybrid"),
+        ] {
+            let options = TorrentCreatorOptions {
+                format,
+                piece_length: Some(32 * 1024),
+                ..Default::default()
+            };
+            let created = create_torrent_file(
+                Path::new(&src),
+                &options,
+                &AtomicU64::new(0),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            std::fs::write(
+                Path::new(&out).join(format!("{name}.torrent")),
+                &created.bytes,
+            )
+            .unwrap();
         }
     }
 

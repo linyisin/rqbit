@@ -31,14 +31,14 @@ tokio = { version = "1", features = [
     "rt",
     "macros",
 ] }
-rand = "0.9"
+rand = "0.10"
 tracing = "0.1.41"
-parking_lot = "0.12.3"
+parking_lot = "0.13"
 bitvec = "1.0.1"
 rustc-hash = "2.1.1"
 tokio-util = "0.7.13"
-ringbuf = "0.4.7"
-metrics = { version = "0.24.1", optional = true }
+ringbuf = "0.6"
+metrics = { version = "0.25", optional = true }
 lazy_static = "1.5.0"
 socket2 = { version = "0.6", features = ["all"] }
 dontfrag = { version = "1.0.1", features = ["tokio"] }
@@ -50,9 +50,9 @@ thiserror = "2.0.12"
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-metrics-exporter-prometheus = "0.17"
-metrics = "0.24.1"
+metrics-exporter-prometheus = "0.19"
+metrics = "0.25"
 futures = "0.3"
 clap = { version = "4.5.29", features = ["derive"] }
 libutp-rs2 = { version = "0.1.4" }
-approx = "0.5.1"
+approx = "0.7"

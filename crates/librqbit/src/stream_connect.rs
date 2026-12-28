@@ -84,7 +84,10 @@ trait ProxyStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ProxyStream for T {}
 
 #[cfg(test)]
-pub(crate) async fn http_connect_for_tests(proxy: &SocksProxyConfig, addr: SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
+pub(crate) async fn http_connect_for_tests(
+    proxy: &SocksProxyConfig,
+    addr: SocketAddr,
+) -> anyhow::Result<tokio::net::TcpStream> {
     http_connect(proxy, addr).await
 }
 
@@ -168,7 +171,8 @@ impl SocksProxyConfig {
         let proxy_addr = (self.host.as_str(), self.port);
 
         if self.kind == ProxyKind::Http {
-            let stream: Box<dyn ProxyStream> = Box::new(http_connect(self, addr).await.map_err(Error::Anyhow)?);
+            let stream: Box<dyn ProxyStream> =
+                Box::new(http_connect(self, addr).await.map_err(Error::Anyhow)?);
             return Ok(tokio::io::split(stream));
         }
         let stream = if let Some((username, password)) = self.username_password.as_ref() {

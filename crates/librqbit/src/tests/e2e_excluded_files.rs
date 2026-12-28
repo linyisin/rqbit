@@ -27,7 +27,13 @@ async fn excluded_file_names() -> anyhow::Result<()> {
     let target = tempfile::TempDir::with_prefix("rqbit_excl_dst").unwrap();
     let root = source.path().join("合集");
     std::fs::create_dir_all(root.join("Sample")).unwrap();
-    for name in ["movie.mkv", "README", "notes.TXT", "Sample/clip.mkv", "setup."] {
+    for name in [
+        "movie.mkv",
+        "README",
+        "notes.TXT",
+        "Sample/clip.mkv",
+        "setup.",
+    ] {
         create_new_file_with_random_content(&root.join(name), 20 * 1024);
     }
     let torrent = create_torrent(

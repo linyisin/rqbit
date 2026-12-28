@@ -171,7 +171,11 @@ async fn tracker_status() -> anyhow::Result<()> {
     )
     .await?;
     let s = status(&ok).unwrap();
-    assert_eq!((s.seeders, s.leechers, s.peers), (Some(6), Some(4), Some(0)), "scrape numbers win");
+    assert_eq!(
+        (s.seeders, s.leechers, s.peers),
+        (Some(6), Some(4), Some(0)),
+        "scrape numbers win"
+    );
     assert!(s.next_announce.is_some());
 
     wait_until(
@@ -186,7 +190,10 @@ async fn tracker_status() -> anyhow::Result<()> {
         Duration::from_secs(20),
     )
     .await?;
-    assert_eq!(status(&fail).unwrap().message.as_deref(), Some("not allowed"));
+    assert_eq!(
+        status(&fail).unwrap().message.as_deref(),
+        Some("not allowed")
+    );
 
     wait_until(
         || {

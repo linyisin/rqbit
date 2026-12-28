@@ -161,6 +161,9 @@ IN_FLIGHT → QUEUED (for all in-flight pieces)
 1. `pause()`:
    - Calls `PieceTracker::into_chunks()` which:
      - For each piece in `inflight`, calls `mark_piece_broken_if_not_have(piece)`
+     - qbt-rs (2026-12-28, upstream #773): the same for each piece in `hashing` (taken out of
+       `inflight` by `take_inflight()`, hash result not reported yet); a result that arrives
+       after the pause is dropped
      - Returns the inner `ChunkTracker`
    - Stores the `ChunkTracker` for resume
 

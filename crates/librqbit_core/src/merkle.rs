@@ -420,9 +420,18 @@ mod tests {
         let hashes = V2Hashes::new(
             piece_length,
             [
-                V2FileInput { length: big.len() as u64, pieces_root: Some(&big_root) },
-                V2FileInput { length: 0, pieces_root: None },
-                V2FileInput { length: small.len() as u64, pieces_root: Some(&small_root) },
+                V2FileInput {
+                    length: big.len() as u64,
+                    pieces_root: Some(&big_root),
+                },
+                V2FileInput {
+                    length: 0,
+                    pieces_root: None,
+                },
+                V2FileInput {
+                    length: small.len() as u64,
+                    pieces_root: Some(&small_root),
+                },
             ],
             &layers,
         )
@@ -475,7 +484,10 @@ mod tests {
     #[test]
     fn rejects_bad_piece_layers() {
         let (big, _, _, big_root) = sample();
-        let input = [V2FileInput { length: big.len() as u64, pieces_root: Some(&big_root) }];
+        let input = [V2FileInput {
+            length: big.len() as u64,
+            pieces_root: Some(&big_root),
+        }];
         let wrong = [7u8; 5 * 32];
         let mut layers = HashMap::new();
         layers.insert(big_root, &wrong[..]);
@@ -513,7 +525,11 @@ mod tests {
         let mut node = merkle_root(nodes, num_leafs(u64::from(count)), layer_pad);
         let mut pos = u64::from(index) >> num_leafs(u64::from(count)).trailing_zeros();
         for uncle in uncles {
-            node = if pos & 1 == 0 { hash_pair(&node, uncle) } else { hash_pair(uncle, &node) };
+            node = if pos & 1 == 0 {
+                hash_pair(&node, uncle)
+            } else {
+                hash_pair(uncle, &node)
+            };
             pos >>= 1;
         }
         // With proofs up to just below the root, the result must be the root.

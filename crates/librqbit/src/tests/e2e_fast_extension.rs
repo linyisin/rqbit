@@ -13,8 +13,8 @@ use anyhow::Context;
 use tokio::time::timeout;
 
 use crate::{
-    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, ManagedTorrent,
-    Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions,
+    ManagedTorrent, Session, SessionOptions,
     api::TorrentIdOrHash,
     choker::ChokeState,
     create_torrent,
@@ -42,7 +42,10 @@ pub(super) async fn seeder() -> anyhow::Result<Seeder> {
     create_new_file_with_random_content(&file, (PIECES * PIECE) as usize);
     let torrent = create_torrent(
         &file,
-        CreateTorrentOptions { piece_length: Some(PIECE), ..Default::default() },
+        CreateTorrentOptions {
+            piece_length: Some(PIECE),
+            ..Default::default()
+        },
         &BlockingSpawner::new(1),
     )
     .await?;
@@ -66,20 +69,36 @@ pub(super) async fn seeder() -> anyhow::Result<Seeder> {
     let handle = session
         .add_torrent(
             AddTorrent::from_bytes(bytes.clone()),
-            Some(AddTorrentOptions { overwrite: true, disable_trackers: true, ..Default::default() }),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                disable_trackers: true,
+                ..Default::default()
+            }),
         )
         .await?
         .into_handle()
         .context("handle")?;
-    timeout(Duration::from_secs(20), handle.wait_until_completed()).await.context("seeder check")??;
+    timeout(Duration::from_secs(20), handle.wait_until_completed())
+        .await
+        .context("seeder check")??;
     let addr = session.listen_addr().context("seeder must listen")?;
-    Ok(Seeder { session, handle, addr, bytes, _dir: dir })
+    Ok(Seeder {
+        session,
+        handle,
+        addr,
+        bytes,
+        _dir: dir,
+    })
 }
 
 pub(super) async fn leecher(
     seeder: &Seeder,
     limit: Option<u32>,
-) -> anyhow::Result<(std::sync::Arc<Session>, std::sync::Arc<ManagedTorrent>, tempfile::TempDir)> {
+) -> anyhow::Result<(
+    std::sync::Arc<Session>,
+    std::sync::Arc<ManagedTorrent>,
+    tempfile::TempDir,
+)> {
     let dir = tempfile::TempDir::with_prefix("rqbit_fast_dl").unwrap();
     let session = Session::new_with_opts(
         dir.path().to_owned(),
@@ -105,19 +124,29 @@ pub(super) async fn leecher(
         .into_handle()
         .context("handle")?;
     if let Some(bps) = limit {
-        handle.set_ratelimits(LimitsConfig { download_bps: NonZeroU32::new(bps), upload_bps: None });
+        handle.set_ratelimits(LimitsConfig {
+            download_bps: NonZeroU32::new(bps),
+            upload_bps: None,
+        });
     }
     Ok((session, handle, dir))
 }
 
-pub(super) fn haves(session: &std::sync::Arc<Session>, handle: &ManagedTorrent) -> Option<Vec<u32>> {
-    let api = crate::api::Api::new(session.clone(), None);
+pub(super) fn haves(
+    session: &std::sync::Arc<Session>,
+    handle: &ManagedTorrent,
+) -> Option<Vec<u32>> {
+    let api = crate::api::Api::for_tests(session.clone());
     let (bf, len) = api.api_dump_haves(TorrentIdOrHash::Id(handle.id())).ok()?;
     Some((0..len).filter(|&i| bf[i as usize]).collect())
 }
 
 /// Polls `f` every 50 ms until it returns `Some`.
-pub(super) async fn poll<T>(what: &str, limit: Duration, mut f: impl FnMut() -> Option<T>) -> anyhow::Result<T> {
+pub(super) async fn poll<T>(
+    what: &str,
+    limit: Duration,
+    mut f: impl FnMut() -> Option<T>,
+) -> anyhow::Result<T> {
     timeout(limit, async {
         loop {
             if let Some(v) = f() {
@@ -132,7 +161,9 @@ pub(super) async fn poll<T>(what: &str, limit: Duration, mut f: impl FnMut() -> 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_choked_peer_downloads_allowed_fast_pieces() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(90), allowed_fast()).await.context("test timed out")?
+    timeout(Duration::from_secs(90), allowed_fast())
+        .await
+        .context("test timed out")?
 }
 
 async fn allowed_fast() -> anyhow::Result<()> {
@@ -142,7 +173,10 @@ async fn allowed_fast() -> anyhow::Result<()> {
     seeder.session.set_upload_slots(Some(1), Some(1));
     let live = seeder.handle.live().context("seeder live")?;
     let (a_session, a_handle, _a_dir) = leecher(&seeder, Some(16 * 1024)).await?;
-    poll("first leecher unchoked", Duration::from_secs(20), || (live.unchoked_peers() == 1).then_some(())).await?;
+    poll("first leecher unchoked", Duration::from_secs(20), || {
+        (live.unchoked_peers() == 1).then_some(())
+    })
+    .await?;
 
     // The second one stays choked, but may fetch its allowed fast pieces.
     let (b_session, b_handle, _b_dir) = leecher(&seeder, None).await?;
@@ -157,9 +191,16 @@ async fn allowed_fast() -> anyhow::Result<()> {
         haves(&b_session, &b_handle).filter(|h| h.len() >= ALLOWED_FAST_SET_SIZE)
     })
     .await?;
-    assert_eq!(got, expected, "a choked peer gets exactly its allowed fast set");
+    assert_eq!(
+        got, expected,
+        "a choked peer gets exactly its allowed fast set"
+    );
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(haves(&b_session, &b_handle).unwrap(), expected, "and nothing more");
+    assert_eq!(
+        haves(&b_session, &b_handle).unwrap(),
+        expected,
+        "and nothing more"
+    );
     assert_eq!(live.unchoked_peers(), 1);
 
     b_session.stop().await;
@@ -171,16 +212,19 @@ async fn allowed_fast() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_requests_are_rejected_when_choked() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(90), rejected()).await.context("test timed out")?
+    timeout(Duration::from_secs(90), rejected())
+        .await
+        .context("test timed out")?
 }
 
 async fn rejected() -> anyhow::Result<()> {
     setup_test_logging();
     let seeder = seeder().await?;
     // Slow uploads, so the leecher's requests queue up at the seeder.
-    seeder
-        .handle
-        .set_ratelimits(LimitsConfig { download_bps: None, upload_bps: NonZeroU32::new(64 * 1024) });
+    seeder.handle.set_ratelimits(LimitsConfig {
+        download_bps: None,
+        upload_bps: NonZeroU32::new(64 * 1024),
+    });
     let live = seeder.handle.live().context("seeder live")?;
     let (session, handle, _dir) = leecher(&seeder, None).await?;
     let leecher_live = poll("leecher live", Duration::from_secs(20), || handle.live()).await?;
@@ -200,7 +244,12 @@ async fn rejected() -> anyhow::Result<()> {
     // would stay in flight forever, as the seeder no longer serves them.
     let mut last = Vec::new();
     poll("rejects", Duration::from_secs(20), || {
-        allowed = allowed_fast_set(peer.ip(), &seeder.handle.info_hash(), PIECES, ALLOWED_FAST_SET_SIZE);
+        allowed = allowed_fast_set(
+            peer.ip(),
+            &seeder.handle.info_hash(),
+            PIECES,
+            ALLOWED_FAST_SET_SIZE,
+        );
         last = leecher_live.inflight_request_pieces(seeder.addr)?;
         last.iter().all(|p| allowed.contains(p)).then_some(())
     })
@@ -209,7 +258,9 @@ async fn rejected() -> anyhow::Result<()> {
 
     // The given-back pieces are fetched once the peer is unchoked again.
     live.set_choke_state(peer, ChokeState::Unchoked, false);
-    timeout(Duration::from_secs(40), handle.wait_until_completed()).await.context("leecher never finished")??;
+    timeout(Duration::from_secs(40), handle.wait_until_completed())
+        .await
+        .context("leecher never finished")??;
 
     session.stop().await;
     seeder.session.stop().await;

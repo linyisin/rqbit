@@ -4,6 +4,8 @@
 //   - 2026-11-22: AcquireRequest::picking selects queued pieces rarest-first or sequentially
 //     (crate::piece_picker); without it the upstream file order is used.
 //   - 2026-11-22: release_piece_owned_by() (a peer rejected a request, Fast extension).
+//   - 2026-12-28: pieces whose hash is being checked are kept in `hashing`, and into_chunks()
+//     requeues them too, so pausing during a hash check doesn't lose the piece (upstream #773).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 //! Coordinates piece download state by wrapping ChunkTracker with inflight piece tracking.
@@ -88,6 +90,9 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    /// qbt-rs: pieces taken out of `inflight` whose hash check hasn't reported yet (upstream
+    /// #773). They are neither in-flight, queued nor have, so pausing must requeue them.
+    hashing: HashSet<ValidPieceIndex>,
 }
 
 impl PieceTracker {
@@ -98,6 +103,7 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            hashing: HashSet::new(),
         }
     }
 
@@ -112,7 +118,9 @@ impl PieceTracker {
     /// need to be put back in the queue so they can be re-downloaded on resume.
     pub fn into_chunks(mut self) -> ChunkTracker {
         // Requeue all in-flight pieces so they'll be re-downloaded on resume
-        for piece in self.inflight.into_keys() {
+        // qbt-rs: so are the pieces whose hash is still being checked; that result arrives after
+        // the pause and is dropped (upstream #773).
+        for piece in self.inflight.into_keys().chain(self.hashing) {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
@@ -251,16 +259,19 @@ impl PieceTracker {
     /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
     pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
         let inflight = self.inflight.remove(&piece)?;
+        self.hashing.insert(piece);
         Some(inflight.started.elapsed())
     }
 
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+        self.hashing.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
     /// Mark piece as failed after hash verification failure - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
+        self.hashing.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
@@ -431,8 +442,7 @@ mod tests {
         let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
         let mut tracker = PieceTracker::new(chunks);
         // a = normal, b = maximum, c = high -> b first, then c, then a.
-        let file_priorities =
-            crate::file_info::file_download_order(&file_infos, Some(&[1, 7, 6]));
+        let file_priorities = crate::file_info::file_download_order(&file_infos, Some(&[1, 7, 6]));
 
         let mut got = Vec::new();
         for _ in 0..6 {
@@ -736,6 +746,48 @@ mod tests {
             AcquireResult::Reserved(p) => assert_eq!(p.get(), 0),
             _ => panic!("Expected to reserve piece 0 after into_chunks"),
         }
+    }
+
+    /// qbt-rs (upstream #773): a piece paused between its last chunk and its hash result is
+    /// queued again, not lost.
+    #[test]
+    fn test_into_chunks_requeues_piece_being_hashed() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(3));
+        let file_infos = make_test_file_infos(3);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let acquire = |tracker: &mut PieceTracker, p: u8| {
+            tracker.acquire_piece(AcquireRequest {
+                peer: peer(p),
+                peer_avg_time: None,
+                priority_pieces: std::iter::empty(),
+                picking: None,
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            })
+        };
+        let piece = match acquire(&mut tracker, 1) {
+            AcquireResult::Reserved(p) => p,
+            r => panic!("expected a reserved piece, got {r:?}"),
+        };
+        assert!(tracker.take_inflight(piece).is_some());
+
+        // Paused while the hash is being checked; that result is dropped.
+        let mut tracker = PieceTracker::new(tracker.into_chunks());
+        assert!(tracker.chunks().iter_queued_piece_ids().any(|p| p == piece));
+        match acquire(&mut tracker, 2) {
+            AcquireResult::Reserved(p) => assert_eq!(p, piece),
+            r => panic!("expected piece {piece} again, got {r:?}"),
+        }
+
+        // A hash result that does arrive takes the piece out of `hashing`.
+        assert!(tracker.take_inflight(piece).is_some());
+        tracker.mark_piece_hash_ok(piece);
+        assert!(tracker.hashing.is_empty());
+        let chunks = tracker.into_chunks();
+        assert!(chunks.is_piece_have(piece));
+        assert!(!chunks.iter_queued_piece_ids().any(|p| p == piece));
     }
 
     #[test]

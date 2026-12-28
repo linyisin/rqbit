@@ -76,7 +76,8 @@ impl Default for UploadSlots {
 impl UploadSlots {
     pub fn set(&self, global: Option<u32>, per_torrent: Option<u32>) {
         self.global.store(global.unwrap_or(0), Ordering::Relaxed);
-        self.per_torrent.store(per_torrent.unwrap_or(0), Ordering::Relaxed);
+        self.per_torrent
+            .store(per_torrent.unwrap_or(0), Ordering::Relaxed);
     }
 
     pub fn get(&self) -> (Option<u32>, Option<u32>) {
@@ -117,9 +118,16 @@ pub struct Candidate {
 
 /// The new state of every candidate (same order). `rotate_optimistic`: move the optimistic slots
 /// (every other round); otherwise the current optimistic peers keep theirs.
-pub fn plan(candidates: &[Candidate], global: Option<u32>, per_torrent: Option<u32>, rotate_optimistic: bool) -> Vec<ChokeState> {
+pub fn plan(
+    candidates: &[Candidate],
+    global: Option<u32>,
+    per_torrent: Option<u32>,
+    rotate_optimistic: bool,
+) -> Vec<ChokeState> {
     let mut out = vec![ChokeState::Choked; candidates.len()];
-    let mut interested: Vec<usize> = (0..candidates.len()).filter(|&i| candidates[i].interested).collect();
+    let mut interested: Vec<usize> = (0..candidates.len())
+        .filter(|&i| candidates[i].interested)
+        .collect();
     // libtorrent's unchoke_compare_fastest_upload (compare_peers first: downloaded in the last
     // round); a choked peer uploaded nothing this round.
     interested.sort_by(|&a, &b| {
@@ -132,8 +140,14 @@ pub fn plan(candidates: &[Candidate], global: Option<u32>, per_torrent: Option<u
     });
     let per_torrent = per_torrent.map(|v| v as usize).unwrap_or(usize::MAX);
     let mut per_torrent_count = std::collections::HashMap::<usize, usize>::new();
-    let slots = global.map(|g| (g as usize).min(interested.len())).unwrap_or(interested.len());
-    let optimistic_slots = if global.is_some() { (slots / 5).max(1).min(slots) } else { 0 };
+    let slots = global
+        .map(|g| (g as usize).min(interested.len()))
+        .unwrap_or(interested.len());
+    let optimistic_slots = if global.is_some() {
+        (slots / 5).max(1).min(slots)
+    } else {
+        0
+    };
     let mut regular = slots - optimistic_slots;
 
     let mut rest = Vec::new();
@@ -161,7 +175,11 @@ pub fn plan(candidates: &[Candidate], global: Option<u32>, per_torrent: Option<u
             }
         }
     }
-    let mut pick: Vec<usize> = rest.iter().copied().filter(|&i| out[i] == ChokeState::Choked).collect();
+    let mut pick: Vec<usize> = rest
+        .iter()
+        .copied()
+        .filter(|&i| out[i] == ChokeState::Choked)
+        .collect();
     // Longest since the last optimistic unchoke first; never-optimistic peers come first.
     pick.sort_by_key(|&i| candidates[i].last_optimistic);
     for i in pick {
@@ -180,11 +198,16 @@ pub fn plan(candidates: &[Candidate], global: Option<u32>, per_torrent: Option<u
 }
 
 /// Runs the choker for the whole session until it is cancelled.
-pub(crate) async fn task_choker(session: std::sync::Weak<crate::Session>, interval: Duration) -> anyhow::Result<()> {
+pub(crate) async fn task_choker(
+    session: std::sync::Weak<crate::Session>,
+    interval: Duration,
+) -> anyhow::Result<()> {
     let mut round: u64 = 0;
     loop {
         tokio::time::sleep(interval).await;
-        let Some(session) = session.upgrade() else { return Ok(()) };
+        let Some(session) = session.upgrade() else {
+            return Ok(());
+        };
         round += 1;
         run_round(&session, round.is_multiple_of(2));
     }
@@ -201,7 +224,10 @@ pub(crate) fn run_round(session: &Arc<crate::Session>, rotate_optimistic: bool) 
         }
         for (addr, candidate) in live.choke_candidates() {
             owners.push((torrent, addr));
-            candidates.push(Candidate { torrent, ..candidate });
+            candidates.push(Candidate {
+                torrent,
+                ..candidate
+            });
         }
     }
     let (global, per_torrent) = session.upload_slots.get();
@@ -220,7 +246,15 @@ mod tests {
     use super::*;
 
     fn peer(torrent: usize, downloaded: u64, uploaded: u64, state: ChokeState) -> Candidate {
-        Candidate { torrent, interested: true, state, downloaded, uploaded, last_unchoke: None, last_optimistic: None }
+        Candidate {
+            torrent,
+            interested: true,
+            state,
+            downloaded,
+            uploaded,
+            last_unchoke: None,
+            last_optimistic: None,
+        }
     }
 
     #[test]
@@ -231,7 +265,10 @@ mod tests {
             peer(0, 0, 900, Unchoked), // fastest upload while seeding-like
             peer(0, 500, 0, Choked),   // gives us the most
             peer(0, 0, 100, Unchoked),
-            Candidate { interested: false, ..peer(0, 999, 999, Unchoked) }, // not interested: choked
+            Candidate {
+                interested: false,
+                ..peer(0, 999, 999, Unchoked)
+            }, // not interested: choked
             peer(1, 0, 0, Choked),
             peer(1, 0, 0, Choked),
             peer(1, 0, 0, Choked),
@@ -247,11 +284,17 @@ mod tests {
 
     #[test]
     fn per_torrent_and_global_limits() {
-        let peers: Vec<_> = (0..10).map(|i| peer(i % 2, 100 - i as u64, 0, ChokeState::Choked)).collect();
+        let peers: Vec<_> = (0..10)
+            .map(|i| peer(i % 2, 100 - i as u64, 0, ChokeState::Choked))
+            .collect();
         // 20 slots, 4 per torrent: 4 + 4.
         let out = plan(&peers, Some(20), Some(4), false);
         for t in 0..2 {
-            let n = out.iter().zip(&peers).filter(|(s, p)| s.is_unchoked() && p.torrent == t).count();
+            let n = out
+                .iter()
+                .zip(&peers)
+                .filter(|(s, p)| s.is_unchoked() && p.torrent == t)
+                .count();
             assert_eq!(n, 4, "torrent {t}");
         }
         // Unlimited: everyone, no optimistic slot.
@@ -268,8 +311,14 @@ mod tests {
         let now = Instant::now();
         let mut peers = vec![
             peer(0, 50, 0, Unchoked),
-            Candidate { last_optimistic: Some(now), ..peer(0, 0, 0, Optimistic) },
-            Candidate { last_optimistic: Some(now - Duration::from_secs(60)), ..peer(0, 0, 0, Choked) },
+            Candidate {
+                last_optimistic: Some(now),
+                ..peer(0, 0, 0, Optimistic)
+            },
+            Candidate {
+                last_optimistic: Some(now - Duration::from_secs(60)),
+                ..peer(0, 0, 0, Choked)
+            },
             peer(0, 0, 0, Choked), // never optimistically unchoked
         ];
         // 2 slots: 1 regular + 1 optimistic. Without rotation the optimistic peer keeps it.

@@ -11,7 +11,9 @@ use super::e2e_fast_extension::{leecher, poll, seeder};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_failed_pieces_are_wasted() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(60), failed_pieces()).await.context("test timed out")?
+    timeout(Duration::from_secs(60), failed_pieces())
+        .await
+        .context("test timed out")?
 }
 
 async fn failed_pieces() -> anyhow::Result<()> {
@@ -26,9 +28,11 @@ async fn failed_pieces() -> anyhow::Result<()> {
 
     let (session, _handle, _dir) = leecher(&seeder, None).await?;
     assert_eq!(session.stats_snapshot().counters.wasted_bytes, 0);
-    poll("a failed piece counted as waste", Duration::from_secs(30), || {
-        (session.stats_snapshot().counters.wasted_bytes >= 16 * 1024).then_some(())
-    })
+    poll(
+        "a failed piece counted as waste",
+        Duration::from_secs(30),
+        || (session.stats_snapshot().counters.wasted_bytes >= 16 * 1024).then_some(()),
+    )
     .await?;
     session.stop().await;
     seeder.session.stop().await;

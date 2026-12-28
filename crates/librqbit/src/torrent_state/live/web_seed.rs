@@ -56,7 +56,10 @@ struct SeedError {
 
 impl SeedError {
     fn new(message: impl Into<String>) -> Self {
-        SeedError { message: message.into(), retry_after: RETRY }
+        SeedError {
+            message: message.into(),
+            retry_after: RETRY,
+        }
     }
 }
 
@@ -108,7 +111,11 @@ impl TorrentStateLive {
             .metadata
             .file_infos
             .iter()
-            .map(|f| FileSpan { offset: f.offset_in_torrent, len: f.len, padding: f.attrs.padding })
+            .map(|f| FileSpan {
+                offset: f.offset_in_torrent,
+                len: f.len,
+                padding: f.attrs.padding,
+            })
             .collect();
         SeedFiles { urls, spans }
     }
@@ -151,7 +158,9 @@ impl TorrentStateLive {
             }
             let permit = slots.acquire().await.map_err(|_| Error::TorrentIsNotLive)?;
             seed.set_active(true);
-            let result = self.web_seed_round(&client, &files, addr, &counters, seed).await;
+            let result = self
+                .web_seed_round(&client, &files, addr, &counters, seed)
+                .await;
             drop(permit);
             match result {
                 Ok(()) => {
@@ -188,9 +197,8 @@ impl TorrentStateLive {
         loop {
             while inflight.len() < PIPELINE {
                 match self.web_seed_acquire(addr, counters)? {
-                    Some(piece) => {
-                        inflight.push(self.web_seed_piece(client, files, addr, counters, seed, piece))
-                    }
+                    Some(piece) => inflight
+                        .push(self.web_seed_piece(client, files, addr, counters, seed, piece)),
                     None => break,
                 }
             }
@@ -207,25 +215,31 @@ impl TorrentStateLive {
         counters: &AtomicPeerCounters,
     ) -> crate::Result<Option<ValidPieceIndex>> {
         let mut g = self.lock_write("web_seed_acquire");
-        let TorrentStateLocked { pieces, file_priorities, .. } = &mut **g;
-        let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
-        Ok(match pieces.acquire_piece(AcquireRequest {
-            peer: addr,
-            peer_avg_time: counters.average_piece_download_time(),
-            priority_pieces: self.streams.iter_next_pieces(&self.lengths),
+        let TorrentStateLocked {
+            pieces,
             file_priorities,
-            file_infos: &self.metadata.file_infos,
-            peer_has_piece: |_| true,
-            can_steal: |_| false,
-            // qbt-rs: web seeds keep the file order (contiguous HTTP ranges), not rarest first.
-            picking: None,
-        }) {
-            AcquireResult::Reserved(piece) | AcquireResult::Stolen { piece, .. } => {
-                trace!(piece = piece.get(), "web seed reserved piece");
-                Some(piece)
-            }
-            AcquireResult::NoneAvailable => None,
-        })
+            ..
+        } = &mut **g;
+        let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+        Ok(
+            match pieces.acquire_piece(AcquireRequest {
+                peer: addr,
+                peer_avg_time: counters.average_piece_download_time(),
+                priority_pieces: self.streams.iter_next_pieces(&self.lengths),
+                file_priorities,
+                file_infos: &self.metadata.file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| false,
+                // qbt-rs: web seeds keep the file order (contiguous HTTP ranges), not rarest first.
+                picking: None,
+            }) {
+                AcquireResult::Reserved(piece) | AcquireResult::Stolen { piece, .. } => {
+                    trace!(piece = piece.get(), "web seed reserved piece");
+                    Some(piece)
+                }
+                AcquireResult::NoneAvailable => None,
+            },
+        )
     }
 
     async fn web_seed_piece(
@@ -251,8 +265,17 @@ impl TorrentStateLive {
                 .as_ref()
                 .ok_or_else(|| SeedError::new("a file name can't be expressed as a URL"))?;
             let file_len = files.spans[segment.file].len;
-            self.web_seed_fetch(client, url, segment.start, segment.len, file_len, &mut data, counters, seed)
-                .await?;
+            self.web_seed_fetch(
+                client,
+                url,
+                segment.start,
+                segment.len,
+                file_len,
+                &mut data,
+                counters,
+                seed,
+            )
+            .await?;
         }
 
         // Same path as peer data: write every chunk, the last one triggers the hash check.
@@ -294,7 +317,9 @@ impl TorrentStateLive {
 
         let status = response.status();
         let whole_file = start == 0 && len == file_len;
-        if status != reqwest::StatusCode::PARTIAL_CONTENT && !(status == reqwest::StatusCode::OK && whole_file) {
+        if status != reqwest::StatusCode::PARTIAL_CONTENT
+            && !(status == reqwest::StatusCode::OK && whole_file)
+        {
             let retry_after = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -306,7 +331,10 @@ impl TorrentStateLive {
             } else {
                 format!("HTTP {status}")
             };
-            return Err(SeedError { message, retry_after: retry_after.unwrap_or(RETRY) });
+            return Err(SeedError {
+                message,
+                retry_after: retry_after.unwrap_or(RETRY),
+            });
         }
 
         let mut received = 0u64;
@@ -336,10 +364,15 @@ impl TorrentStateLive {
             counters.fetched_bytes.fetch_add(n, Ordering::Relaxed);
             seed.downloaded.fetch_add(n, Ordering::Relaxed);
             self.stats.fetched_bytes.fetch_add(n, Ordering::Relaxed);
-            self.session_stats.counters.fetched_bytes.fetch_add(n, Ordering::Relaxed);
+            self.session_stats
+                .counters
+                .fetched_bytes
+                .fetch_add(n, Ordering::Relaxed);
         }
         if received != len {
-            return Err(SeedError::new(format!("the server sent {received} of {len} bytes")));
+            return Err(SeedError::new(format!(
+                "the server sent {received} of {len} bytes"
+            )));
         }
         Ok(())
     }

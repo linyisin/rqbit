@@ -91,7 +91,8 @@ impl Rc4 {
             self.i = self.i.wrapping_add(1);
             self.j = self.j.wrapping_add(self.s[self.i as usize]);
             self.s.swap(self.i as usize, self.j as usize);
-            let k = self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
+            let k =
+                self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
             *b ^= k;
         }
     }
@@ -118,7 +119,10 @@ fn to_key_bytes(n: &BigUint) -> [u8; KEY_LEN] {
 fn generate_keypair() -> KeyPair {
     let private = BigUint::from_bytes_be(&rand::random::<[u8; 20]>());
     let public = BigUint::from(2u32).modpow(&private, &prime());
-    KeyPair { private, public: to_key_bytes(&public) }
+    KeyPair {
+        private,
+        public: to_key_bytes(&public),
+    }
 }
 
 fn shared_secret(keys: &KeyPair, other_public: &[u8]) -> anyhow::Result<[u8; KEY_LEN]> {
@@ -237,7 +241,10 @@ where
     msg1.extend_from_slice(&random_pad());
     writer.write_all(&msg1).await?;
 
-    let mut incoming = Incoming { reader, buf: Vec::new() };
+    let mut incoming = Incoming {
+        reader,
+        buf: Vec::new(),
+    };
     incoming.ensure(KEY_LEN).await?;
     let yb = incoming.take(KEY_LEN);
     let s = shared_secret(&keys, &yb)?;
@@ -309,7 +316,10 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut incoming = Incoming { reader, buf: already_read.to_vec() };
+    let mut incoming = Incoming {
+        reader,
+        buf: already_read.to_vec(),
+    };
     incoming.ensure(KEY_LEN).await?;
     let ya = incoming.take(KEY_LEN);
 
@@ -323,7 +333,8 @@ where
     incoming.ensure(20).await?;
     let obfuscated: [u8; 20] = incoming.take(20).try_into().unwrap();
     let req2 = xor20(&obfuscated, &hash(&[b"req3", &s]));
-    let info_hash = find_torrent(&req2).context("encrypted handshake for a torrent we don't have")?;
+    let info_hash =
+        find_torrent(&req2).context("encrypted handshake for a torrent we don't have")?;
     let skey = info_hash.0;
 
     let mut dec = Rc4::for_mse(&hash(&[b"keyA", &s, &skey]));
@@ -389,7 +400,12 @@ pub struct MseReader<R> {
 
 impl<R> MseReader<R> {
     pub fn new(inner: R, prefix: Vec<u8>, cipher: Option<Rc4>) -> Self {
-        Self { inner, prefix, pos: 0, cipher }
+        Self {
+            inner,
+            prefix,
+            pos: 0,
+            cipher,
+        }
     }
 }
 
@@ -434,7 +450,12 @@ pub struct MseWriter<W> {
 
 impl<W> MseWriter<W> {
     pub fn new(inner: W, cipher: Option<Rc4>) -> Self {
-        Self { inner, cipher, pending: Vec::new(), pending_pos: 0 }
+        Self {
+            inner,
+            cipher,
+            pending: Vec::new(),
+            pending_pos: 0,
+        }
     }
 }
 
@@ -443,7 +464,10 @@ impl<W: AsyncWrite + Unpin> MseWriter<W> {
         while self.pending_pos < self.pending.len() {
             match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_pos..]) {
                 Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")));
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero",
+                    )));
                 }
                 Poll::Ready(Ok(n)) => self.pending_pos += n,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -457,7 +481,11 @@ impl<W: AsyncWrite + Unpin> MseWriter<W> {
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for MseWriter<W> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         if this.cipher.is_none() {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
@@ -501,7 +529,10 @@ mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
@@ -523,7 +554,10 @@ mod tests {
         assert_eq!(prime().bits(), 768);
         let a = generate_keypair();
         let b = generate_keypair();
-        assert_eq!(shared_secret(&a, &b.public).unwrap(), shared_secret(&b, &a.public).unwrap());
+        assert_eq!(
+            shared_secret(&a, &b.public).unwrap(),
+            shared_secret(&b, &a.public).unwrap()
+        );
         assert!(shared_secret(&a, &[0u8; KEY_LEN]).is_err());
         assert!(shared_secret(&a, &[1u8]).is_err());
     }
@@ -540,7 +574,8 @@ mod tests {
         let req2 = req2_hash(&responder_has);
         tokio::join!(
             initiate(&mut ar, &mut aw, info_hash, init_policy),
-            respond(&mut br, &mut bw, &[], resp_policy, |h| (*h == req2).then_some(responder_has)),
+            respond(&mut br, &mut bw, &[], resp_policy, |h| (*h == req2)
+                .then_some(responder_has)),
         )
     }
 
@@ -553,7 +588,9 @@ mod tests {
         let req2 = req2_hash(&info_hash);
         let (ra, rb) = tokio::join!(
             initiate(&mut ar, &mut aw, info_hash, EncryptionPolicy::Enabled),
-            respond(&mut br, &mut bw, &[], EncryptionPolicy::Enabled, |h| (*h == req2).then_some(info_hash)),
+            respond(&mut br, &mut bw, &[], EncryptionPolicy::Enabled, |h| (*h
+                == req2)
+                .then_some(info_hash)),
         );
         let (ea, eb) = (ra.unwrap(), rb.unwrap());
         assert_eq!((ea.selected, eb.selected), (CRYPTO_RC4, CRYPTO_RC4));
@@ -603,7 +640,9 @@ mod tests {
         let (mut ar, mut aw) = tokio::io::split(a);
         let (mut br, mut bw) = tokio::io::split(b);
         let resp = tokio::spawn(async move {
-            respond(&mut br, &mut bw, &[], EncryptionPolicy::Enabled, |_| None).await.map(|_| ())
+            respond(&mut br, &mut bw, &[], EncryptionPolicy::Enabled, |_| None)
+                .await
+                .map(|_| ())
         });
         let init = initiate(&mut ar, &mut aw, ih, EncryptionPolicy::Enabled);
         let init = tokio::time::timeout(std::time::Duration::from_secs(5), init).await;
@@ -613,8 +652,14 @@ mod tests {
 
     #[test]
     fn select_respects_policy() {
-        assert_eq!(select(CRYPTO_RC4 | CRYPTO_PLAINTEXT, EncryptionPolicy::Enabled).unwrap(), CRYPTO_RC4);
-        assert_eq!(select(CRYPTO_PLAINTEXT, EncryptionPolicy::Enabled).unwrap(), CRYPTO_PLAINTEXT);
+        assert_eq!(
+            select(CRYPTO_RC4 | CRYPTO_PLAINTEXT, EncryptionPolicy::Enabled).unwrap(),
+            CRYPTO_RC4
+        );
+        assert_eq!(
+            select(CRYPTO_PLAINTEXT, EncryptionPolicy::Enabled).unwrap(),
+            CRYPTO_PLAINTEXT
+        );
         assert!(select(CRYPTO_PLAINTEXT, EncryptionPolicy::Required).is_err());
         assert!(select(0, EncryptionPolicy::Enabled).is_err());
     }

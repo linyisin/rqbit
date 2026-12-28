@@ -359,7 +359,9 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
             return true;
         }
         match (&self.info.length, &self.info.file_tree) {
-            (None, Some(tree)) => tree.files.len() > 1 || tree.files.iter().any(|f| f.path.len() > 1),
+            (None, Some(tree)) => {
+                tree.files.len() > 1 || tree.files.iter().any(|f| f.path.len() > 1)
+            }
             _ => false,
         }
     }
@@ -398,17 +400,24 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
             }
         }
         let known = |root: &Hash| {
-            self.info.file_tree.iter().flat_map(|t| t.files.iter()).any(|f| {
-                f.pieces_root.as_ref().is_some_and(|r| r.as_ref() == root)
-            })
+            self.info
+                .file_tree
+                .iter()
+                .flat_map(|t| t.files.iter())
+                .any(|f| f.pieces_root.as_ref().is_some_and(|r| r.as_ref() == root))
         };
         if !layers.keys().all(known) {
             return Err(Error::V2UnknownPieceLayersEntry);
         }
-        let files = self.info.file_tree.iter().flat_map(|t| t.files.iter()).map(|f| V2FileInput {
-            length: f.length,
-            pieces_root: f.pieces_root.as_ref().map(|r| r.as_ref()),
-        });
+        let files = self
+            .info
+            .file_tree
+            .iter()
+            .flat_map(|t| t.files.iter())
+            .map(|f| V2FileInput {
+                length: f.length,
+                pieces_root: f.pieces_root.as_ref().map(|r| r.as_ref()),
+            });
         let hashes = V2Hashes::new(self.info.piece_length, files, &layers)?;
         if hashes.num_pieces() != self.lengths.total_pieces() as usize {
             return Err(Error::V2PieceLayerCountMismatch {
@@ -622,9 +631,13 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                 }
                 let piece_length = u64::from(self.piece_length);
                 let last = files.len() - 1;
-                Ok(Either::Right(Either::Right(files.iter().enumerate().flat_map(
-                    move |(idx, f)| {
-                        let rem = if piece_length > 0 { f.length % piece_length } else { 0 };
+                Ok(Either::Right(Either::Right(
+                    files.iter().enumerate().flat_map(move |(idx, f)| {
+                        let rem = if piece_length > 0 {
+                            f.length % piece_length
+                        } else {
+                            0
+                        };
                         let pad = (idx != last && rem != 0).then(|| FileDetails {
                             filename: FileIteratorName {
                                 encoding,
@@ -650,8 +663,8 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                             implicit_padding: false,
                         })
                         .chain(pad)
-                    },
-                ))))
+                    }),
+                )))
             }
             // Single-file
             (Some(length), None) => Ok(Either::Left(once(FileDetails {
@@ -672,17 +685,19 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                 if files.is_empty() {
                     return Err(Error::BadTorrentMultiFileEmpty);
                 }
-                Ok(Either::Right(Either::Left(files.iter().map(move |f| FileDetails {
-                    filename: FileIteratorName {
-                        encoding,
-                        data: FileIteratorNameData::Tree(&f.path),
-                    },
-                    len: f.length,
-                    attr: f.attr.as_ref(),
-                    sha1: f.sha1.as_ref(),
-                    symlink_path: f.symlink_path.as_deref(),
-                    pieces_root: None,
-                    implicit_padding: false,
+                Ok(Either::Right(Either::Left(files.iter().map(move |f| {
+                    FileDetails {
+                        filename: FileIteratorName {
+                            encoding,
+                            data: FileIteratorNameData::Tree(&f.path),
+                        },
+                        len: f.length,
+                        attr: f.attr.as_ref(),
+                        sha1: f.sha1.as_ref(),
+                        symlink_path: f.symlink_path.as_deref(),
+                        pieces_root: None,
+                        implicit_padding: false,
+                    }
                 }))))
             }
             _ => Err(Error::BadTorrentBothSingleAndMultiFile),
@@ -1010,10 +1025,20 @@ mod v2_tests {
         let v = attach("v2_only.torrent").unwrap();
         assert!(v.is_v2_only());
         assert!(!v.is_multi_file());
-        let files: Vec<_> = v.iter_file_details().map(|f| (f.filename.to_string(), f.len)).collect();
+        let files: Vec<_> = v
+            .iter_file_details()
+            .map(|f| (f.filename.to_string(), f.len))
+            .collect();
         assert_eq!(files, [("test1MB".to_owned(), 1048576)]);
         assert_eq!(
-            hex::encode(v.iter_file_details().next().unwrap().pieces_root.unwrap().as_ref()),
+            hex::encode(
+                v.iter_file_details()
+                    .next()
+                    .unwrap()
+                    .pieces_root
+                    .unwrap()
+                    .as_ref()
+            ),
             "515ea9181744b817744ded9d2e8e9dc6a8450c0b0c52e24b5077f302ffbd9008"
         );
         // The piece layer was checked against that root.
@@ -1104,7 +1129,14 @@ mod v2_tests {
         let info: TorrentMetaV1Info<ByteBuf> = bencode::from_bytes(&info).unwrap();
         // Same root for different sizes is rejected, so give each file its own.
         let mut info = info;
-        for (i, f) in info.file_tree.as_mut().unwrap().files.iter_mut().enumerate() {
+        for (i, f) in info
+            .file_tree
+            .as_mut()
+            .unwrap()
+            .files
+            .iter_mut()
+            .enumerate()
+        {
             if f.pieces_root.is_some() {
                 let r: &'static [u8] = vec![i as u8 + 1; 32].leak();
                 f.pieces_root = Some(ByteBuf(r));

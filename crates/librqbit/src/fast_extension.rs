@@ -51,7 +51,12 @@ pub(crate) const MAX_ALLOWED_FAST_RECEIVED: usize = 30;
 pub(crate) const ALLOWED_FAST_BLOCK_FACTOR: u32 = 3;
 
 /// The canonical allowed fast set of `k` pieces for a peer at `ip` (BEP 6).
-pub(crate) fn allowed_fast_set(ip: IpAddr, info_hash: &Id20, num_pieces: u32, k: usize) -> Vec<u32> {
+pub(crate) fn allowed_fast_set(
+    ip: IpAddr,
+    info_hash: &Id20,
+    num_pieces: u32,
+    k: usize,
+) -> Vec<u32> {
     if num_pieces == 0 {
         return Vec::new();
     }
@@ -96,7 +101,10 @@ mod tests {
     fn test_bep6_vectors() {
         let ih = Id20::new([0xaa; 20]);
         let ip: IpAddr = "80.4.4.200".parse().unwrap();
-        assert_eq!(allowed_fast_set(ip, &ih, 1313, 7), vec![1059, 431, 808, 1217, 287, 376, 1188]);
+        assert_eq!(
+            allowed_fast_set(ip, &ih, 1313, 7),
+            vec![1059, 431, 808, 1217, 287, 376, 1188]
+        );
         assert_eq!(
             allowed_fast_set(ip, &ih, 1313, 9),
             vec![1059, 431, 808, 1217, 287, 376, 1188, 353, 508]
@@ -111,7 +119,10 @@ mod tests {
         let mapped = allowed_fast_set("::ffff:10.1.2.9".parse().unwrap(), &ih, 500, 5);
         assert_eq!(a, b);
         assert_eq!(a, mapped);
-        assert_ne!(a, allowed_fast_set("10.1.3.3".parse().unwrap(), &ih, 500, 5));
+        assert_ne!(
+            a,
+            allowed_fast_set("10.1.3.3".parse().unwrap(), &ih, 500, 5)
+        );
     }
 
     #[test]

@@ -191,7 +191,9 @@ impl<BufType: Serialize + AsRef<[u8]>> Serialize for FileTreeV2<BufType> {
                     SerNode::Dir(children) => children,
                     // A path goes through a file: the tree was invalid to begin with.
                     SerNode::File(_) => {
-                        return Err(serde::ser::Error::custom("file tree: file used as directory"));
+                        return Err(serde::ser::Error::custom(
+                            "file tree: file used as directory",
+                        ));
                     }
                 };
             }

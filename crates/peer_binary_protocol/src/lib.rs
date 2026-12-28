@@ -606,7 +606,8 @@ impl Message<'_> {
             MSGID_HASHES => {
                 check_msg_len!(min 48); // HashRequest::LEN
                 let request = HashRequest::deserialize(&mut buf).unwrap();
-                let (hashes_0, hashes_1) = buf.consume_variable(msg_len - HashRequest::LEN).unwrap();
+                let (hashes_0, hashes_1) =
+                    buf.consume_variable(msg_len - HashRequest::LEN).unwrap();
                 Ok((
                     Message::Hashes(Hashes {
                         request,
@@ -767,7 +768,10 @@ mod tests {
                 Message::RejectRequest(Request::new(1, 0x4000, 0x4000)),
                 vec![0, 0, 0, 13, 16, 0, 0, 0, 1, 0, 0, 0x40, 0, 0, 0, 0x40, 0],
             ),
-            (Message::AllowedFast(0x0102), vec![0, 0, 0, 5, 17, 0, 0, 1, 2]),
+            (
+                Message::AllowedFast(0x0102),
+                vec![0, 0, 0, 5, 17, 0, 0, 1, 2],
+            ),
         ];
         for (msg, wire) in cases {
             let mut out = [0u8; 32];

@@ -218,7 +218,10 @@ mod tests {
 
     #[test]
     fn test_mapped_v4_is_checked_as_v4() {
-        let list = IpRanges::new(std::iter::once(Ipv4Addr::new(10, 0, 0, 0)..Ipv4Addr::new(10, 0, 1, 0)), []);
+        let list = IpRanges::new(
+            std::iter::once(Ipv4Addr::new(10, 0, 0, 0)..Ipv4Addr::new(10, 0, 1, 0)),
+            [],
+        );
         assert!(list.has("10.0.0.5".parse().unwrap()));
         assert!(list.has("::ffff:10.0.0.5".parse().unwrap()));
         assert!(!list.has("::ffff:10.0.1.0".parse().unwrap()));

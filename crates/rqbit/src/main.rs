@@ -2,6 +2,7 @@
 //   - ConnectionOptions gained an `encryption` field; fill it with `..Default::default()`.
 //   - 2026-11-22: SessionOptions gained `choke_interval` (default).
 //   - 2026-11-22: SessionOptions::disable_pex and anonymous_mode (both off in the CLI).
+//   - 2026-12-28: SessionOptions::disk (default disk options).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -701,6 +702,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         choke_interval: None,
         disable_pex: false,
         anonymous_mode: false,
+        disk: Default::default(),
     };
 
     #[allow(clippy::needless_update)]

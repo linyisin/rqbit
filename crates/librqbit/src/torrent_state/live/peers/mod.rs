@@ -1,5 +1,7 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-22: piece availability
 // (PeerStates::availability), kept in sync with live peers' bitfields.
+//   - 2026-12-28: a dead peer that a tracker, DHT or PEX names again is retried after a minute
+//     instead of waiting out its whole backoff (upstream #363, libtorrent's min_reconnect_time).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
@@ -17,6 +19,10 @@ use crate::{
 use self::stats::{AggregatePeerStats, AggregatePeerStatsAtomic};
 
 use super::peer::{LivePeerState, Peer, PeerRx, PeerState, PeerTx};
+
+/// qbt-rs: how long a dead peer waits at least before a source naming it again gets it retried
+/// (libtorrent's min_reconnect_time).
+const MIN_RECONNECT_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub mod stats;
 
@@ -48,7 +54,26 @@ impl PeerStates {
     pub fn add_if_not_seen(&self, addr: SocketAddr) -> Option<PeerHandle> {
         use dashmap::mapref::entry::Entry;
         match self.states.entry(addr) {
-            Entry::Occupied(_) => None,
+            Entry::Occupied(mut occ) => {
+                // qbt-rs (upstream #363): after the network was down for a while every peer has
+                // failed a few times, and the backoff (x6 each time) keeps them dead for many
+                // minutes. A source naming the peer again is a hint that it is reachable, like
+                // libtorrent's peer_list::add_peer giving a peer from the tracker another try;
+                // libtorrent waits min_reconnect_time (60 s) between attempts.
+                let peer = occ.get_mut();
+                let waited_enough = peer
+                    .stats
+                    .dead_since
+                    .is_some_and(|t| t.elapsed() >= MIN_RECONNECT_TIME);
+                if matches!(peer.get_state(), PeerState::Dead)
+                    && waited_enough
+                    && peer.outgoing_address == Some(addr)
+                {
+                    peer.set_state(PeerState::Queued, self);
+                    return Some(addr);
+                }
+                None
+            }
             Entry::Vacant(vac) => {
                 vac.insert(Peer::new_with_outgoing_address(addr));
                 atomic_inc(&self.stats.queued);
@@ -228,6 +253,29 @@ mod tests {
             .unwrap()
             .unwrap();
         (addr, rx)
+    }
+
+    // qbt-rs (upstream #363): a dead peer named again by a source is queued once it has waited
+    // a minute, not before.
+    #[test]
+    fn dead_peer_named_again_is_retried_after_a_minute() {
+        let peers = make_peer_states();
+        let addr: SocketAddr = "192.0.2.1:6881".parse().unwrap();
+        assert_eq!(peers.add_if_not_seen(addr), Some(addr));
+        peers.with_peer_mut(addr, "test", |p| p.set_state(PeerState::Dead, &peers));
+        assert_eq!(peers.add_if_not_seen(addr), None, "just died: wait");
+
+        let long_ago = std::time::Instant::now() - MIN_RECONNECT_TIME;
+        peers.with_peer_mut(addr, "test", |p| p.stats.dead_since = Some(long_ago));
+        assert_eq!(peers.add_if_not_seen(addr), Some(addr));
+        assert!(
+            peers
+                .with_peer(addr, |p| matches!(p.get_state(), PeerState::Queued))
+                .unwrap()
+        );
+        assert_eq!(peers.add_if_not_seen(addr), None, "already queued");
+        assert_eq!(peers.stats().queued, 1, "counted once");
+        assert_eq!(peers.stats().dead, 0);
     }
 
     fn live_seeders(peers: &PeerStates) -> (u32, u32) {

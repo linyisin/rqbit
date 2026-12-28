@@ -88,7 +88,13 @@ struct TimestampHistory {
 
 impl TimestampHistory {
     fn new() -> Self {
-        TimestampHistory { history: [0; HISTORY_SIZE], index: 0, base: 0, num_samples: 0, initialized: false }
+        TimestampHistory {
+            history: [0; HISTORY_SIZE],
+            index: 0,
+            base: 0,
+            num_samples: 0,
+            initialized: false,
+        }
     }
 
     /// Adds a sample and returns it minus the base delay. `step`: a minute has passed.
@@ -184,7 +190,11 @@ impl CongestionController for Ledbat {
     }
 
     fn sshthresh(&self) -> usize {
-        if self.ssthresh.is_finite() { self.ssthresh as usize } else { usize::MAX }
+        if self.ssthresh.is_finite() {
+            self.ssthresh as usize
+        } else {
+            usize::MAX
+        }
     }
 
     fn set_mss(&mut self, mss: usize) {
@@ -197,7 +207,9 @@ impl CongestionController for Ledbat {
     }
 
     fn on_recovered(&mut self, new_cwnd_bytes: usize, new_sshthresh: usize) {
-        self.cwnd = (new_cwnd_bytes as f64).min(self.rwnd).max(2. * self.mss_f());
+        self.cwnd = (new_cwnd_bytes as f64)
+            .min(self.rwnd)
+            .max(2. * self.mss_f());
         self.ssthresh = new_sshthresh as f64;
         self.slow_start = false;
     }
@@ -245,7 +257,9 @@ impl CongestionController for Ledbat {
         };
         // RFC 6817: never below one MSS. Don't grow far past what the remote accepts.
         let ceiling = self.rwnd.max(2. * self.mss_f());
-        self.cwnd = (self.cwnd + gain).max(self.mss_f()).min(ceiling.max(self.cwnd));
+        self.cwnd = (self.cwnd + gain)
+            .max(self.mss_f())
+            .min(ceiling.max(self.cwnd));
     }
 
     /// Packet loss (libtorrent `experienced_loss`): cut the window in half.
@@ -304,9 +318,17 @@ mod tests {
     #[test]
     fn base_delay_is_the_minimum() {
         let mut h = TimestampHistory::new();
-        assert_eq!(h.add_sample(50_000, false), 0, "the first sample is the base");
+        assert_eq!(
+            h.add_sample(50_000, false),
+            0,
+            "the first sample is the base"
+        );
         assert_eq!(h.add_sample(80_000, false), 30_000);
-        assert_eq!(h.add_sample(40_000, false), 0, "a lower sample becomes the base");
+        assert_eq!(
+            h.add_sample(40_000, false),
+            0,
+            "a lower sample becomes the base"
+        );
         assert_eq!(h.add_sample(45_000, false), 5_000);
         // Clocks that wrap around keep working.
         let mut h = TimestampHistory::new();
@@ -339,7 +361,11 @@ mod tests {
         // Base delay 20 ms, no queue: slow start doubles the window every RTT.
         let start = l.window();
         one_rtt(&mut l, &rtte, &mut now, 20_000);
-        assert!(l.window() >= 2 * start - MSS, "slow start: {start} -> {}", l.window());
+        assert!(
+            l.window() >= 2 * start - MSS,
+            "slow start: {start} -> {}",
+            l.window()
+        );
         for _ in 0..5 {
             one_rtt(&mut l, &rtte, &mut now, 20_000);
         }
@@ -367,7 +393,10 @@ mod tests {
         // Below target, out of slow start: linear growth, at most GAIN_BYTES per RTT.
         one_rtt(&mut l, &rtte, &mut now, 20_000);
         let grown = l.window() - on_target;
-        assert!(grown > 0 && grown as f64 <= super::GAIN_BYTES + 1., "{grown}");
+        assert!(
+            grown > 0 && grown as f64 <= super::GAIN_BYTES + 1.,
+            "{grown}"
+        );
     }
 
     #[test]
@@ -403,7 +432,11 @@ mod tests {
         assert_eq!(l.queuing_delay_us(), Some(0));
         now += HISTORY_STEP / 2;
         l.on_delay_sample(now, 10_000);
-        assert_eq!(l.last_step + HISTORY_STEP / 2, now, "no step before a minute");
+        assert_eq!(
+            l.last_step + HISTORY_STEP / 2,
+            now,
+            "no step before a minute"
+        );
     }
 
     #[test]

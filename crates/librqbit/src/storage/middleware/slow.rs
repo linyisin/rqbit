@@ -1,5 +1,5 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-25: forward set_file_naming()
-// and preallocate() to the wrapped storage.
+// and preallocate() to the wrapped storage. 2026-12-29: and set_file_wanted().
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 /*
@@ -144,6 +144,10 @@ impl<U: TorrentStorage> TorrentStorage for SlowStorage<U> {
         naming: crate::storage::FileNaming,
     ) -> anyhow::Result<()> {
         self.underlying.set_file_naming(file_id, naming)
+    }
+
+    fn set_file_wanted(&self, file_id: usize, wanted: bool) -> anyhow::Result<()> {
+        self.underlying.set_file_wanted(file_id, wanted)
     }
 
     fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {

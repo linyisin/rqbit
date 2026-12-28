@@ -1,5 +1,6 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-21: fills the new BitTorrent
 // v2 fields of the metainfo structs (always empty: created torrents are v1).
+// 2026-12-28: no extra piece hash when the data ends on a piece boundary (upstream issue #698).
 // Licensed under Apache-2.0 like the rest of rqbit.
 
 use std::borrow::Cow;
@@ -158,7 +159,12 @@ async fn create_torrent_raw<'a>(
         }
     }
 
-    if remaining_piece_length > 0 && length > 0 {
+    // qbt-rs (upstream issue #698): only a partly filled piece is still pending. The old check
+    // (`remaining_piece_length > 0 && length > 0`) added the hash of nothing when the data ended
+    // exactly on a piece boundary, and libtorrent rejects such a torrent ("incorrect number of
+    // piece hashes"); `length` was also only the last file's, so a trailing empty file dropped
+    // the last piece.
+    if remaining_piece_length < piece_length {
         piece_hashes.extend_from_slice(&piece_checksum.finish());
     }
     Ok(CreateTorrentRawResult {
@@ -271,5 +277,38 @@ mod tests {
 
         let deserialized = torrent_from_bytes(&bytes).unwrap();
         assert_eq!(torrent.info_hash(), deserialized.info_hash);
+    }
+
+    /// qbt-rs: one hash per piece, also when the data ends exactly on a piece boundary or is
+    /// followed by an empty file (upstream issue #698).
+    #[tokio::test]
+    async fn test_piece_count_on_piece_boundary() {
+        let piece_length = 16384u32;
+        for (sizes, pieces) in [
+            (vec![2 * 16384], 2),
+            (vec![2 * 16384 + 1], 3),
+            (vec![16384, 16384], 2),
+            (vec![16384 + 5, 0], 2),
+            (vec![16384, 0], 1),
+        ] {
+            let dir = tempfile::TempDir::with_prefix("rqbit_test_piece_count").unwrap();
+            for (i, size) in sizes.iter().enumerate() {
+                std::fs::write(dir.path().join(format!("f{i}")), vec![7u8; *size]).unwrap();
+            }
+            let options = crate::CreateTorrentOptions {
+                piece_length: Some(piece_length),
+                ..Default::default()
+            };
+            let torrent = create_torrent(dir.path(), options, &BlockingSpawner::new(1))
+                .await
+                .unwrap();
+            let bytes = torrent.as_bytes().unwrap();
+            let parsed = torrent_from_bytes(&bytes).unwrap();
+            assert_eq!(
+                parsed.info.data.pieces.as_ref().len(),
+                pieces * 20,
+                "file sizes {sizes:?}"
+            );
+        }
     }
 }

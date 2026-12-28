@@ -1,3 +1,4 @@
+// Modified by qbt-rs, 2026-12-28: clippy cleanup (collapsed nested ifs, struct initializer).
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-26: LEDBAT (BEP 29) is a congestion
 // controller kind and the default, as in libtorrent/qBittorrent.
 // Licensed under Apache-2.0 like the rest of librqbit-utp; this notice satisfies section 4(b).
@@ -281,11 +282,11 @@ impl ConnectingPerAddr {
     // TODO: use connection ID instead of sequence number. Or even both.
     fn pop(&mut self, s: SeqNr) -> Option<Connecting> {
         for slot in self.slots.iter_mut() {
-            if let Some(c) = slot {
-                if c.seq_nr == s {
-                    self.len -= 1;
-                    return slot.take();
-                }
+            if let Some(c) = slot
+                && c.seq_nr == s
+            {
+                self.len -= 1;
+                return slot.take();
             }
         }
         None
@@ -293,11 +294,11 @@ impl ConnectingPerAddr {
 
     fn pop_by_token(&mut self, token: ConnectToken) -> Option<Connecting> {
         for slot in self.slots.iter_mut() {
-            if let Some(c) = slot {
-                if c.token == token {
-                    self.len -= 1;
-                    return slot.take();
-                }
+            if let Some(c) = slot
+                && c.token == token
+            {
+                self.len -= 1;
+                return slot.take();
             }
         }
         None
@@ -610,10 +611,10 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
             ack_nr: syn.header.seq_nr,
             ..Default::default()
         };
-        if let Ok(len) = packet.serialize(&mut buf[..]) {
-            if let Err(e) = self.socket.transport.send_to(&buf[..len], syn.remote).await {
-                debug!(remote=?syn.remote, "error sending ST_RESET: {e:#}");
-            }
+        if let Ok(len) = packet.serialize(&mut buf[..])
+            && let Err(e) = self.socket.transport.send_to(&buf[..len], syn.remote).await
+        {
+            debug!(remote=?syn.remote, "error sending ST_RESET: {e:#}");
         }
     }
 

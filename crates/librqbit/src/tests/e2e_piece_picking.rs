@@ -8,7 +8,8 @@ use anyhow::Context;
 use tokio::time::timeout;
 
 use crate::{
-    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, Session,
+    SessionOptions,
     api::TorrentIdOrHash,
     create_torrent,
     limits::LimitsConfig,
@@ -39,7 +40,10 @@ async fn first_pieces(mode: Mode) -> anyhow::Result<(Vec<bool>, Vec<u32>, Vec<u3
     create_new_file_with_random_content(&file, PIECES * PIECE);
     let torrent = create_torrent(
         &file,
-        CreateTorrentOptions { piece_length: Some(PIECE_U32), ..Default::default() },
+        CreateTorrentOptions {
+            piece_length: Some(PIECE_U32),
+            ..Default::default()
+        },
         &BlockingSpawner::new(1),
     )
     .await?;
@@ -63,14 +67,21 @@ async fn first_pieces(mode: Mode) -> anyhow::Result<(Vec<bool>, Vec<u32>, Vec<u3
     let seeder_handle = seeder
         .add_torrent(
             AddTorrent::from_bytes(bytes.clone()),
-            Some(AddTorrentOptions { overwrite: true, disable_trackers: true, ..Default::default() }),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                disable_trackers: true,
+                ..Default::default()
+            }),
         )
         .await?
         .into_handle()
         .context("handle")?;
-    timeout(Duration::from_secs(20), seeder_handle.wait_until_completed())
-        .await
-        .context("seeder never finished checking")??;
+    timeout(
+        Duration::from_secs(20),
+        seeder_handle.wait_until_completed(),
+    )
+    .await
+    .context("seeder never finished checking")??;
     let seeder_addr = seeder.listen_addr().context("seeder must listen")?;
 
     let dl_dir = tempfile::TempDir::with_prefix("rqbit_pick_dl").unwrap();
@@ -101,16 +112,21 @@ async fn first_pieces(mode: Mode) -> anyhow::Result<(Vec<bool>, Vec<u32>, Vec<u3
     // Set while paused, applied when it goes live.
     handle.set_sequential_download(matches!(mode, Mode::Sequential | Mode::SequentialFirstLast));
     handle.set_first_last_piece_priority(matches!(mode, Mode::SequentialFirstLast));
-    handle.set_ratelimits(LimitsConfig { download_bps: NonZeroU32::new(64 * 1024), upload_bps: None });
+    handle.set_ratelimits(LimitsConfig {
+        download_bps: NonZeroU32::new(64 * 1024),
+        upload_bps: None,
+    });
     // Added paused, the torrent first checks its (missing) files; unpausing before it is
     // actually paused would be ignored.
-    poll("paused after the initial check", Duration::from_secs(30), || {
-        matches!(handle.stats().state, crate::TorrentStatsState::Paused).then_some(())
-    })
+    poll(
+        "paused after the initial check",
+        Duration::from_secs(30),
+        || matches!(handle.stats().state, crate::TorrentStatsState::Paused).then_some(()),
+    )
     .await?;
     client.unpause(&handle).await?;
 
-    let api = crate::api::Api::new(client.clone(), None);
+    let api = crate::api::Api::for_tests(client.clone());
     let id = TorrentIdOrHash::Id(handle.id());
     let haves = || -> Option<Vec<bool>> {
         let (bf, len) = api.api_dump_haves(id).ok()?;
@@ -122,12 +138,20 @@ async fn first_pieces(mode: Mode) -> anyhow::Result<(Vec<bool>, Vec<u32>, Vec<u3
         last.clone().filter(|a| a.iter().all(|&c| c == 1))
     })
     .await
-    .with_context(|| format!("last availability: {last:?}, stats: {:?}", handle.stats().live.map(|l| l.snapshot.peer_stats)))?;
+    .with_context(|| {
+        format!(
+            "last availability: {last:?}, stats: {:?}",
+            handle.stats().live.map(|l| l.snapshot.peer_stats)
+        )
+    })?;
     let have = poll("12 pieces", Duration::from_secs(30), || {
         haves().filter(|h| h.iter().filter(|b| **b).count() >= 12)
     })
     .await?;
-    assert_eq!(handle.sequential_download(), matches!(mode, Mode::Sequential | Mode::SequentialFirstLast));
+    assert_eq!(
+        handle.sequential_download(),
+        matches!(mode, Mode::Sequential | Mode::SequentialFirstLast)
+    );
     let allowed = crate::fast_extension::allowed_fast_set(
         std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
         &handle.info_hash(),
@@ -142,11 +166,18 @@ async fn first_pieces(mode: Mode) -> anyhow::Result<(Vec<bool>, Vec<u32>, Vec<u3
 
 /// `have` without the allowed fast pieces.
 fn without(have: &[bool], allowed: &[u32]) -> Vec<bool> {
-    (0..).zip(have).map(|(i, b)| *b && !allowed.contains(&i)).collect()
+    (0..)
+        .zip(have)
+        .map(|(i, b)| *b && !allowed.contains(&i))
+        .collect()
 }
 
 /// Polls `f` every 50 ms until it returns `Some`.
-async fn poll<T>(what: &str, limit: Duration, mut f: impl FnMut() -> Option<T>) -> anyhow::Result<T> {
+async fn poll<T>(
+    what: &str,
+    limit: Duration,
+    mut f: impl FnMut() -> Option<T>,
+) -> anyhow::Result<T> {
     timeout(limit, async {
         loop {
             if let Some(v) = f() {
@@ -167,33 +198,55 @@ fn summary(have: &[bool]) -> (usize, usize) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rarest_first_is_not_sequential() -> anyhow::Result<()> {
-    let (have, availability, _) = timeout(Duration::from_secs(90), first_pieces(Mode::RarestFirst)).await??;
-    assert_eq!(availability, vec![1; PIECES], "one seeder: every piece available once");
+    let (have, availability, _) =
+        timeout(Duration::from_secs(90), first_pieces(Mode::RarestFirst)).await??;
+    assert_eq!(
+        availability,
+        vec![1; PIECES],
+        "one seeder: every piece available once"
+    );
     let (count, max) = summary(&have);
     // Equal availability: a per-torrent random order (like libtorrent). The chance that 12
     // random pieces of 64 all fall in the first 20 is negligible.
-    assert!(max >= count + 8, "expected scattered pieces, got {count} pieces up to {max}: {have:?}");
+    assert!(
+        max >= count + 8,
+        "expected scattered pieces, got {count} pieces up to {max}: {have:?}"
+    );
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sequential_downloads_in_order() -> anyhow::Result<()> {
-    let (have, _, allowed) = timeout(Duration::from_secs(90), first_pieces(Mode::Sequential)).await??;
+    let (have, _, allowed) =
+        timeout(Duration::from_secs(90), first_pieces(Mode::Sequential)).await??;
     let ordered = without(&have, &allowed);
     let (count, max) = summary(&ordered);
     // In order, with a few pieces of slack for requests in flight.
-    assert!(max < count + 8, "expected a prefix, got {count} pieces up to {max}: {have:?}, allowed fast {allowed:?}");
+    assert!(
+        max < count + 8,
+        "expected a prefix, got {count} pieces up to {max}: {have:?}, allowed fast {allowed:?}"
+    );
     assert!(have[0] && (!have[PIECES - 1] || allowed.contains(&(PIECES_U32 - 1))));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_first_last_pieces_come_first() -> anyhow::Result<()> {
-    let (have, _, allowed) = timeout(Duration::from_secs(90), first_pieces(Mode::SequentialFirstLast)).await??;
+    let (have, _, allowed) = timeout(
+        Duration::from_secs(90),
+        first_pieces(Mode::SequentialFirstLast),
+    )
+    .await??;
     // 1% of a 64-piece file rounds up to one piece at each end.
-    assert!(have[0] && have[PIECES - 1], "first and last piece first: {have:?}");
+    assert!(
+        have[0] && have[PIECES - 1],
+        "first and last piece first: {have:?}"
+    );
     let ordered = without(&have[..PIECES - 1], &allowed);
     let (count, max) = summary(&ordered);
-    assert!(max < count + 8, "expected a prefix, got {count} pieces up to {max}: {have:?}, allowed fast {allowed:?}");
+    assert!(
+        max < count + 8,
+        "expected a prefix, got {count} pieces up to {max}: {have:?}, allowed fast {allowed:?}"
+    );
     Ok(())
 }

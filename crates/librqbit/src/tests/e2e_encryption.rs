@@ -65,9 +65,12 @@ async fn transfer(
         .await?
         .into_handle()
         .context("handle")?;
-    timeout(Duration::from_secs(20), seeder_handle.wait_until_completed())
-        .await
-        .context("seeder never finished checking")??;
+    timeout(
+        Duration::from_secs(20),
+        seeder_handle.wait_until_completed(),
+    )
+    .await
+    .context("seeder never finished checking")??;
     let seeder_addr = seeder.listen_addr().context("seeder must listen")?;
 
     let dl_dir = tempfile::TempDir::with_prefix("rqbit_enc_dl").unwrap();
@@ -102,8 +105,8 @@ async fn transfer(
     let finished = timeout(limit, client_handle.wait_until_completed())
         .await
         .is_ok_and(|r| r.is_ok());
-    let same = finished
-        && std::fs::read(dl_dir.path().join("data.bin")).ok() == std::fs::read(&file).ok();
+    let same =
+        finished && std::fs::read(dl_dir.path().join("data.bin")).ok() == std::fs::read(&file).ok();
 
     client.stop().await;
     seeder.stop().await;
@@ -148,6 +151,9 @@ async fn test_required_refuses_plaintext_peers() -> anyhow::Result<()> {
         Duration::from_secs(5),
     )
     .await?;
-    assert!(!finished, "a seeder that requires encryption must not serve plaintext peers");
+    assert!(
+        !finished,
+        "a seeder that requires encryption must not serve plaintext peers"
+    );
     Ok(())
 }

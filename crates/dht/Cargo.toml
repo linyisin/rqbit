@@ -34,4 +34,6 @@ librqbit-dualstack-sockets.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-tracing-subscriber.workspace = true
+# qbt-rs (2026-12-28): the example uses tracing_subscriber::fmt, which the workspace's
+# default-features = false leaves out when this crate is built on its own.
+tracing-subscriber = { workspace = true, features = ["fmt"] }

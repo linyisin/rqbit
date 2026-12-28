@@ -40,8 +40,9 @@ impl Limit {
         let lim = self.limiter.load().clone();
         if let Some(rl) = lim.as_ref() {
             // qbt-rs: governor refuses a request bigger than the burst size (= bps) outright.
-            let burst = NonZeroU32::new(self.current_bps.load(std::sync::atomic::Ordering::Relaxed))
-                .unwrap_or(size);
+            let burst =
+                NonZeroU32::new(self.current_bps.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or(size);
             let mut left = size.get();
             while left > 0 {
                 let step = left.min(burst.get());

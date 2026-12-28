@@ -8,20 +8,30 @@ use anyhow::Context;
 use tokio::time::timeout;
 
 use crate::{
-    AddTorrent, AddTorrentOptions, ContentLayout, CreateTorrentOptions, Session, SessionOptions, create_torrent,
+    AddTorrent, AddTorrentOptions, ContentLayout, CreateTorrentOptions, Session, SessionOptions,
+    create_torrent,
     spawn_utils::BlockingSpawner,
     tests::test_util::{create_new_file_with_random_content, setup_test_logging, wait_until},
 };
 
 async fn torrent_bytes(path: &Path) -> anyhow::Result<bytes::Bytes> {
-    create_torrent(path, CreateTorrentOptions { piece_length: Some(16 * 1024), ..Default::default() }, &BlockingSpawner::new(1))
-        .await?
-        .as_bytes()
+    create_torrent(
+        path,
+        CreateTorrentOptions {
+            piece_length: Some(16 * 1024),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?
+    .as_bytes()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_content_layout() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(60), content_layout()).await.context("test timed out")?
+    timeout(Duration::from_secs(60), content_layout())
+        .await
+        .context("test timed out")?
 }
 
 async fn content_layout() -> anyhow::Result<()> {
@@ -39,7 +49,13 @@ async fn content_layout() -> anyhow::Result<()> {
     let dir = tempfile::TempDir::with_prefix("rqbit_layout").unwrap();
     let session = Session::new_with_opts(
         dir.path().to_owned(),
-        SessionOptions { dht: None, persistence: None, listen: None, disable_local_service_discovery: true, ..Default::default() },
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            ..Default::default()
+        },
     )
     .await?;
 
@@ -73,16 +89,25 @@ async fn content_layout() -> anyhow::Result<()> {
             None => save.clone(),
         };
         assert_eq!(handle.output_folder(), expected, "case {i}: {layout:?}");
-        assert_eq!(handle.save_path(), save, "case {i}: save path without the torrent's own folder");
-        assert_eq!(handle.content_root().as_deref(), root.map(Path::new), "case {i}");
+        assert_eq!(
+            handle.save_path(),
+            save,
+            "case {i}: save path without the torrent's own folder"
+        );
+        assert_eq!(
+            handle.content_root().as_deref(),
+            root.map(Path::new),
+            "case {i}"
+        );
         session.delete(handle.id().into(), false).await?;
     }
 
     // Moving keeps the layout: a multi-file torrent without its folder stays without one, a
     // single-file one with a folder keeps it.
-    for (bytes, layout, file) in
-        [(&multi_bytes, ContentLayout::NoSubfolder, "一.bin"), (&single_bytes, ContentLayout::Subfolder, "影片/影片.mkv")]
-    {
+    for (bytes, layout, file) in [
+        (&multi_bytes, ContentLayout::NoSubfolder, "一.bin"),
+        (&single_bytes, ContentLayout::Subfolder, "影片/影片.mkv"),
+    ] {
         let save = dir.path().join("before");
         let target = dir.path().join(format!("after-{layout:?}"));
         let handle = session
@@ -111,7 +136,10 @@ async fn content_layout() -> anyhow::Result<()> {
         .await?;
         session.move_storage(&handle, target.clone()).await?;
         assert_eq!(handle.save_path(), target);
-        assert!(target.join(file).exists(), "{layout:?}: {file} under the new save path");
+        assert!(
+            target.join(file).exists(),
+            "{layout:?}: {file} under the new save path"
+        );
         session.delete(handle.id().into(), false).await?;
     }
     Ok(())
