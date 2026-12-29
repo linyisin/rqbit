@@ -6,6 +6,8 @@
 // 2026-11-26: trackers can be added and removed while running (qBittorrent's "Add trackers",
 // "Edit tracker URL", "Remove tracker"), and a reannounce can target some trackers only
 // ("Force reannounce to selected").
+// 2026-12-29: TrackerStatuses holds the list of trackers to announce to (with tiers); a running
+// TrackerComms follows it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -17,8 +19,10 @@ use anyhow::{Context, bail};
 use bencode::BencodeValue;
 use buffers::ByteBuf;
 use librqbit_core::hash_id::Id20;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use url::Url;
+
+use crate::tracker_tiers::TrackerList;
 
 /// How often to scrape a tracker (after a successful announce). Scrapes only add the
 /// "times downloaded" number; seeders/leechers already come with every announce.
@@ -59,59 +63,42 @@ pub struct TrackerStatus {
     pub last_scrape: Option<Instant>,
 }
 
-/// Shared, cheaply clonable status table for one torrent, keyed by tracker URL.
+/// Shared, cheaply clonable: the trackers one torrent announces to and what is known about each
+/// (keyed by URL). A running TrackerComms follows the changes made here.
 #[derive(Clone)]
 pub struct TrackerStatuses {
     map: Arc<RwLock<HashMap<String, TrackerStatus>>>,
-    /// Bumped by [`TrackerStatuses::reannounce`]; tracker monitors wait on it while sleeping.
-    reannounce: Arc<tokio::sync::watch::Sender<u64>>,
-    /// qbt-rs: which trackers the last reannounce was for (`None` = all).
-    reannounce_targets: Arc<RwLock<Option<HashSet<String>>>>,
-    /// qbt-rs: trackers added or removed while running.
-    changes: Arc<parking_lot::Mutex<TrackerChanges>>,
-    /// qbt-rs: wakes the running TrackerComms when trackers were added.
-    added_signal: Arc<tokio::sync::Notify>,
+    requests: Arc<Mutex<Requests>>,
+    /// Wakes the running TrackerComms after a change of `requests`.
+    changed: Arc<tokio::sync::watch::Sender<()>>,
 }
 
+/// What a running TrackerComms has to do.
 #[derive(Default)]
-struct TrackerChanges {
-    /// Waiting for the running TrackerComms to start them.
-    added: Vec<Url>,
-    /// Their monitors stop before their next announce.
-    removed: HashSet<String>,
-    /// Trackers with a running monitor.
-    active: HashSet<String>,
-    /// Running TrackerComms streams.
-    streams: usize,
+struct Requests {
+    /// Goes up with every change; the reannounces below are the value they were made at.
+    count: u64,
+    list: TrackerList,
+    /// The last reannounce to all trackers, and to single ones.
+    reannounce_all: u64,
+    reannounce: HashMap<Url, u64>,
+}
+
+/// The changes since the last call of [`TrackerStatuses::changes_since`].
+pub(crate) struct Changes {
+    /// For the next call.
+    pub seen: u64,
+    pub list: TrackerList,
+    pub reannounce_all: bool,
+    pub reannounce: HashSet<Url>,
 }
 
 impl Default for TrackerStatuses {
     fn default() -> Self {
         Self {
             map: Default::default(),
-            reannounce: Arc::new(tokio::sync::watch::channel(0).0),
-            reannounce_targets: Default::default(),
-            changes: Default::default(),
-            added_signal: Default::default(),
-        }
-    }
-}
-
-/// qbt-rs: keeps [`TrackerStatuses`] informed about a running monitor or stream; undone on drop
-/// (the torrent stopped and dropped its tracker stream).
-pub(crate) struct RunningGuard {
-    statuses: TrackerStatuses,
-    tracker: Option<String>,
-}
-
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        let mut c = self.statuses.changes.lock();
-        match &self.tracker {
-            Some(url) => {
-                c.active.remove(url);
-            }
-            None => c.streams = c.streams.saturating_sub(1),
+            requests: Default::default(),
+            changed: Arc::new(tokio::sync::watch::channel(()).0),
         }
     }
 }
@@ -123,108 +110,69 @@ impl std::fmt::Debug for TrackerStatuses {
 }
 
 impl TrackerStatuses {
-    /// Ask every tracker to announce now, ignoring the tracker's (min) interval.
+    fn request(&self, f: impl FnOnce(&mut Requests)) {
+        {
+            let mut r = self.requests.lock();
+            r.count += 1;
+            f(&mut r);
+        }
+        self.changed.send_replace(());
+    }
+
+    /// Ask every tracker in use to announce now, ignoring the tracker's (min) interval.
     pub fn reannounce(&self) {
-        *self.reannounce_targets.write() = None;
-        self.reannounce.send_modify(|n| *n = n.wrapping_add(1));
+        self.request(|r| r.reannounce_all = r.count);
     }
 
-    /// qbt-rs: like [`reannounce`](Self::reannounce), for these trackers only.
+    /// Like [`reannounce`](Self::reannounce), for these trackers only, and also when they aren't
+    /// in use because another one of their tier is.
     pub fn reannounce_some(&self, urls: &[Url]) {
-        *self.reannounce_targets.write() = Some(urls.iter().map(|u| u.to_string()).collect());
-        self.reannounce.send_modify(|n| *n = n.wrapping_add(1));
+        self.request(|r| {
+            r.reannounce
+                .extend(urls.iter().map(|u| (u.clone(), r.count)))
+        });
     }
 
-    /// qbt-rs: whether the last reannounce (or a removal) concerns this tracker.
-    pub(crate) fn reannounce_applies(&self, url: &Url) -> bool {
-        self.is_removed(url)
-            || self
-                .reannounce_targets
-                .read()
-                .as_ref()
-                .is_none_or(|t| t.contains(url.as_str()))
-    }
-
-    /// qbt-rs: add a tracker while running. A running TrackerComms starts announcing to it
-    /// right away; returns false when there is none (the caller has to start one).
-    pub fn add(&self, url: Url) -> bool {
-        self.register(&url);
-        let mut c = self.changes.lock();
-        c.removed.remove(url.as_str());
-        if c.active.contains(url.as_str()) {
-            return true; // its monitor is still running (it was removed and added back)
-        }
-        if c.streams == 0 {
-            return false;
-        }
-        c.added.push(url);
-        drop(c);
-        self.added_signal.notify_one();
-        true
-    }
-
-    /// qbt-rs: remove a tracker while running: it disappears from the list and its monitor stops
-    /// before its next announce.
-    pub fn remove(&self, url: &Url) {
-        self.map.write().remove(url.as_str());
-        let mut c = self.changes.lock();
-        c.added.retain(|u| u != url);
-        c.removed.insert(url.to_string());
-        drop(c);
-        // Wake sleeping monitors so the removed one stops now.
-        self.reannounce.send_modify(|n| *n = n.wrapping_add(1));
-    }
-
-    pub(crate) fn is_removed(&self, url: &Url) -> bool {
-        self.changes.lock().removed.contains(url.as_str())
-    }
-
-    /// qbt-rs: a monitor calls this before each announce; true means it was removed and must
-    /// stop (it is no longer active).
-    pub(crate) fn leave_if_removed(&self, url: &Url) -> bool {
-        let mut c = self.changes.lock();
-        if c.removed.remove(url.as_str()) {
-            c.active.remove(url.as_str());
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn take_added(&self) -> Vec<Url> {
-        std::mem::take(&mut self.changes.lock().added)
-    }
-
-    pub(crate) fn added_signal(&self) -> Arc<tokio::sync::Notify> {
-        self.added_signal.clone()
-    }
-
-    /// qbt-rs: a monitor for this tracker started (`None`: a TrackerComms stream started).
-    pub(crate) fn running(&self, tracker: Option<&Url>) -> RunningGuard {
-        let mut c = self.changes.lock();
-        match tracker {
-            Some(url) => {
-                c.active.insert(url.to_string());
-                c.removed.remove(url.as_str());
+    /// The trackers to announce to. A running TrackerComms starts with the new ones right away
+    /// and forgets the ones that are gone.
+    pub fn set_list(&self, list: TrackerList) {
+        {
+            let mut map = self.map.write();
+            let urls: HashSet<&str> = list.urls().map(Url::as_str).collect();
+            map.retain(|url, _| urls.contains(url.as_str()));
+            for url in urls {
+                if !map.contains_key(url) {
+                    map.insert(url.to_owned(), TrackerStatus::default());
+                }
             }
-            None => c.streams += 1,
         }
-        RunningGuard {
-            statuses: self.clone(),
-            tracker: tracker.map(|u| u.to_string()),
+        self.request(|r| {
+            r.reannounce.retain(|url, _| list.urls().any(|u| u == url));
+            r.list = list;
+        });
+    }
+
+    /// The current list, and what was asked for after `seen`.
+    pub(crate) fn changes_since(&self, seen: u64) -> Changes {
+        let r = self.requests.lock();
+        Changes {
+            seen: r.count,
+            list: r.list.clone(),
+            reannounce_all: r.reannounce_all > seen,
+            reannounce: r
+                .reannounce
+                .iter()
+                .filter(|(_, n)| **n > seen)
+                .map(|(url, _)| url.clone())
+                .collect(),
         }
     }
 
-    /// qbt-rs: number of running TrackerComms streams for this torrent.
-    pub fn running_streams(&self) -> usize {
-        self.changes.lock().streams
+    pub(crate) fn changed(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
     }
 
-    /// A receiver that sees the next [`TrackerStatuses::reannounce`] call.
-    pub fn reannounce_signal(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.reannounce.subscribe()
-    }
-
-    /// All known trackers with their status.
+    /// All known trackers with their status, sorted by URL.
     pub fn snapshot(&self) -> Vec<(String, TrackerStatus)> {
         let mut v: Vec<_> = self
             .map
@@ -240,17 +188,11 @@ impl TrackerStatuses {
         self.map.read().get(url.as_str()).cloned()
     }
 
-    /// Make sure every tracker shows up, even before its first announce.
-    pub fn register(&self, url: &Url) {
-        self.map.write().entry(url.to_string()).or_default();
-    }
-
+    /// Does nothing for a tracker that isn't in the list (removed during its announce).
     pub fn update(&self, url: &Url, f: impl FnOnce(&mut TrackerStatus)) {
-        // qbt-rs: an announce that was in flight when the tracker got removed doesn't bring it back.
-        if self.is_removed(url) {
-            return;
+        if let Some(status) = self.map.write().get_mut(url.as_str()) {
+            f(status);
         }
-        f(self.map.write().entry(url.to_string()).or_default());
     }
 }
 
@@ -354,30 +296,47 @@ mod tests {
         assert!(parse_http_scrape(b"le", &hash).is_err());
     }
 
-    #[tokio::test]
-    async fn reannounce_wakes_waiters() {
-        let s = TrackerStatuses::default();
-        let mut rx = s.reannounce_signal();
-        let s2 = s.clone();
-        tokio::spawn(async move { s2.reannounce() });
-        tokio::time::timeout(Duration::from_secs(5), rx.changed())
-            .await
-            .unwrap()
-            .unwrap();
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
     }
 
     #[test]
-    fn statuses_are_shared_and_sorted() {
+    fn requests_are_seen_once() {
         let s = TrackerStatuses::default();
-        let a = Url::parse("udp://b.example:1/announce").unwrap();
-        let b = Url::parse("http://a.example/announce").unwrap();
-        s.register(&a);
-        s.clone()
-            .update(&b, |st| st.state = TrackerStatusState::Working);
+        let [a, b] = ["http://a.example/announce", "http://b.example/announce"].map(url);
+        s.set_list(TrackerList::from_tiers([[a.clone()], [b.clone()]]));
+        let rx = s.changed();
+        let seen = s.changes_since(0).seen;
+        s.reannounce_some(std::slice::from_ref(&a));
+        s.reannounce_some(std::slice::from_ref(&b));
+        assert!(rx.has_changed().unwrap());
+        // The second one didn't replace the first.
+        let c = s.changes_since(seen);
+        assert_eq!(c.reannounce, [a.clone(), b.clone()].into());
+        assert!(!c.reannounce_all);
+        s.reannounce();
+        let c = s.changes_since(c.seen);
+        assert!(c.reannounce.is_empty() && c.reannounce_all);
+        assert!(!s.changes_since(c.seen).reannounce_all);
+    }
+
+    #[test]
+    fn statuses_follow_the_list() {
+        let s = TrackerStatuses::default();
+        let a = url("udp://b.example:1/announce");
+        let b = url("http://a.example/announce");
+        s.set_list(TrackerList::from_tiers([[a.clone()], [b.clone()]]));
+        let working = |st: &mut TrackerStatus| st.state = TrackerStatusState::Working;
+        s.clone().update(&b, working);
         let snap = s.snapshot();
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0].0, b.to_string());
         assert_eq!(snap[0].1.state, TrackerStatusState::Working);
         assert_eq!(s.get(&a).unwrap().state, TrackerStatusState::NotContacted);
+        // An announce that was under way when its tracker was removed doesn't bring it back.
+        s.set_list(TrackerList::from_tiers([[b.clone()]]));
+        s.update(&a, working);
+        assert_eq!(s.snapshot().len(), 1);
+        assert_eq!(s.get(&b).unwrap().state, TrackerStatusState::Working);
     }
 }

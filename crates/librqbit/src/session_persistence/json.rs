@@ -174,14 +174,10 @@ impl JsonSessionPersistenceStore {
             bail!("storages other than FilesystemStorageFactory are not supported");
         }
 
+        let trackers = torrent.trackers();
         let st = SerializedTorrent {
-            trackers: torrent
-                .shared()
-                .trackers
-                .read()
-                .iter()
-                .map(|u| u.to_string())
-                .collect(),
+            trackers: trackers.urls().map(|u| u.to_string()).collect(),
+            tracker_tiers: Some(trackers.iter().map(|t| t.tier).collect()),
             info_hash: torrent.info_hash(),
             // we don't serialize this here, but to a file instead.
             torrent_bytes: Default::default(),

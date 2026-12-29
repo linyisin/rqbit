@@ -54,6 +54,11 @@
 //   - 2026-12-29: review: a failed incoming handshake no longer stalls the others; a torrent that
 //     can't be restored doesn't keep the session from starting; a private torrent always uses
 //     the same (first) tracker; a failed copy to another disk leaves no partial file behind.
+//   - 2026-12-29: tracker tiers (BEP 12): torrents keep an ordered TrackerList,
+//     AddTorrentOptions::tracker_tiers / tracker_list, set_announce_rules(). Private torrents use
+//     all of their trackers, one at a time (before: only the first), and never the session's.
+//     Trackers added to a torrent that is still being checked aren't forgotten any more, and
+//     set_trackers() saves the list. The tracker stream doesn't keep its session alive.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -63,7 +68,7 @@ use std::{
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -119,7 +124,9 @@ use librqbit_core::{
     magnet::Magnet,
     peer_id::generate_azereus_style,
     spawn_utils::spawn_with_cancel,
-    torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info, os_file_name},
+    torrent_metainfo::{
+        TorrentMetaV1, TorrentMetaV1Owned, ValidatedTorrentMetaV1Info, os_file_name,
+    },
 };
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
 use librqbit_utp::BindDevice;
@@ -129,7 +136,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{TrackerComms, TrackerStatuses, UdpTrackerClient};
+use tracker_comms::{
+    AnnounceRules, SharedAnnounceRules, Tracker, TrackerComms, TrackerList, TrackerStatuses,
+    UdpTrackerClient,
+};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -199,6 +209,8 @@ pub struct Session {
     default_storage_factory: Option<BoxStorageFactory>,
     persistence: Option<Arc<dyn SessionPersistenceStore>>,
     trackers: HashSet<url::Url>,
+    /// qbt-rs: for public torrents.
+    announce_rules: SharedAnnounceRules,
 
     lsd: Option<LocalServiceDiscovery>,
 
@@ -525,6 +537,12 @@ pub struct AddTorrentOptions {
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
+    /// qbt-rs: the tier of each of `trackers`, counted from the torrent's last one. Without it
+    /// every one gets a tier of its own.
+    pub tracker_tiers: Option<Vec<u32>>,
+    /// qbt-rs: use exactly these, whatever the torrent has and `trackers` says (a restored one).
+    #[serde(skip)]
+    pub tracker_list: Option<TrackerList>,
 
     /// qbt-rs: whether the files get a folder of their own (qBittorrent's content layout).
     #[serde(default)]
@@ -727,6 +745,9 @@ pub struct SessionOptions {
     // The list of tracker URLs to always use for each torrent.
     pub trackers: HashSet<url::Url>,
 
+    /// qbt-rs: which trackers a public torrent announces to (see set_announce_rules).
+    pub announce_rules: AnnounceRules,
+
     /// Default peer limit per torrent.
     pub peer_limit: Option<usize>,
 
@@ -777,6 +798,7 @@ impl Default for SessionOptions {
             blocklist_url: None,
             allowlist_url: None,
             trackers: HashSet::new(),
+            announce_rules: AnnounceRules::default(),
             peer_limit: None,
             #[cfg(feature = "disable-upload")]
             disable_upload: false,
@@ -793,14 +815,14 @@ impl Default for SessionOptions {
 
 fn torrent_file_from_info_bytes(
     info_bytes: &[u8],
-    trackers: &[url::Url],
+    trackers: &TrackerList,
     piece_layers: &crate::peer_info_reader::PieceLayers,
 ) -> anyhow::Result<Bytes> {
     #[derive(Serialize)]
     struct Tmp<'a> {
         announce: &'a str,
         #[serde(rename = "announce-list")]
-        announce_list: &'a [&'a [url::Url]],
+        announce_list: Vec<Vec<&'a url::Url>>,
         info: bencode::raw_value::RawValue<&'a [u8]>,
         // qbt-rs: v2-only torrents need their piece layers (BEP 52).
         #[serde(rename = "piece layers", skip_serializing_if = "Option::is_none")]
@@ -824,12 +846,31 @@ fn torrent_file_from_info_bytes(
     let mut w = Vec::new();
     let v = Tmp {
         info: bencode::raw_value::RawValue(info_bytes),
-        announce: trackers.first().map(|s| s.as_str()).unwrap_or(""),
-        announce_list: &[trackers],
+        announce: trackers.urls().next().map(|s| s.as_str()).unwrap_or(""),
+        announce_list: trackers.tiers(),
         piece_layers: layers_raw.as_deref().map(bencode::raw_value::RawValue),
     };
     bencode_serialize_to_writer(&v, &mut w)?;
     Ok(w.into())
+}
+
+/// qbt-rs: the trackers of a .torrent file with their tiers (BEP 12).
+pub(crate) fn trackers_of_torrent<B: AsRef<[u8]>>(torrent: &TorrentMetaV1<B>) -> TrackerList {
+    let url = |t: &B| {
+        let url = std::str::from_utf8(t.as_ref())
+            .ok()
+            .and_then(|t| t.parse().ok());
+        if url.is_none() {
+            warn!("cannot parse a tracker's url, ignoring");
+        }
+        url
+    };
+    let tiers = &torrent.announce_list;
+    if tiers.iter().flatten().next().is_some() {
+        TrackerList::from_tiers(tiers.iter().map(|tier| tier.iter().filter_map(url)))
+    } else {
+        TrackerList::from_tiers([torrent.announce.iter().filter_map(url)])
+    }
 }
 
 pub(crate) struct CheckedIncomingConnection {
@@ -848,7 +889,8 @@ struct InternalAddResult {
     /// qbt-rs: the SHA-256 info hash of a v2-only magnet link (to check its metadata).
     info_hash_v2: Option<librqbit_core::Id32>,
     metadata: Option<TorrentMetadata>,
-    trackers: Vec<url::Url>,
+    /// Of the source, without AddTorrentOptions::trackers.
+    trackers: TrackerList,
     /// qbt-rs: BEP 19 web seeds from the .torrent's "url-list".
     web_seeds: Vec<url::Url>,
     name: Option<String>,
@@ -1128,6 +1170,7 @@ impl Session {
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
+                announce_rules: Arc::new(RwLock::new(opts.announce_rules)),
                 disable_trackers: opts.disable_trackers,
                 peer_limit: opts.peer_limit,
                 client_name_and_version,
@@ -1737,13 +1780,8 @@ impl Session {
                     InternalAddResult {
                         info_hash,
                         info_hash_v2: magnet_v2,
-                        // qbt-rs: custom trackers are added to magnet links too (qBittorrent does).
-                        trackers: magnet
-                            .trackers
-                            .into_iter()
-                            .chain(opts.trackers.clone().unwrap_or_default())
-                            .filter_map(|t| url::Url::parse(&t).ok())
-                            .collect(),
+                        // qbt-rs: each has a tier of its own, as in libtorrent.
+                        trackers: TrackerList::from_strings(&magnet.trackers, None),
                         // qbt-rs: "ws" parameters (BEP 19) of the magnet link.
                         web_seeds: magnet
                             .web_seeds
@@ -1778,41 +1816,18 @@ impl Session {
                         }
                     };
 
-                    let mut trackers = torrent
-                        .meta
-                        .iter_announce()
-                        .unique()
-                        .filter_map(|tracker| match std::str::from_utf8(tracker.as_ref()) {
-                            Ok(url) => Some(url.to_owned()),
-                            Err(_) => {
-                                warn!("cannot parse tracker url as utf-8, ignoring");
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    // qbt-rs: like qBittorrent's "automatically add these trackers", not for
-                    // private torrents.
-                    if let Some(custom_trackers) = opts.trackers.clone()
-                        && !torrent.meta.info.data.private
-                    {
-                        trackers.extend(custom_trackers);
-                    }
-
                     let web_seeds =
                         crate::web_seed::url_list_from_torrent_bytes(&torrent.torrent_bytes);
                     InternalAddResult {
                         info_hash: torrent.meta.info_hash,
                         info_hash_v2: None,
                         web_seeds,
+                        trackers: trackers_of_torrent(&torrent.meta),
                         metadata: Some(TorrentMetadata::new(
                             torrent.meta.info.data.validate()?,
                             torrent.torrent_bytes,
                             torrent.meta.info.raw_bytes.0,
                         )?),
-                        trackers: trackers
-                            .iter()
-                            .filter_map(|t| url::Url::parse(t).ok())
-                            .collect(),
                         name: None,
                     }
                 }
@@ -1833,7 +1848,7 @@ impl Session {
             info_hash,
             info_hash_v2: magnet_v2,
             metadata,
-            trackers,
+            mut trackers,
             web_seeds,
             name,
         } = add_res;
@@ -1849,14 +1864,9 @@ impl Session {
                 .find_map(|(id, t)| (t.info_hash() == info_hash).then(|| (*id, t.clone())))
         {
             if opts.merge_trackers_on_duplicate {
-                let custom = opts.trackers.clone().unwrap_or_default();
-                let custom: Vec<url::Url> = custom
-                    .iter()
-                    .filter_map(|t| url::Url::parse(t).ok())
-                    .collect();
                 self.merge_trackers_into(
                     &handle,
-                    trackers.iter().filter(|t| !custom.contains(t)).cloned(),
+                    trackers.iter().cloned(),
                     web_seeds.iter().cloned(),
                     metadata.as_ref().is_some_and(|m| m.info.info().private),
                 );
@@ -1865,6 +1875,16 @@ impl Session {
         }
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
+        if let Some(list) = opts.tracker_list.take() {
+            trackers = list;
+        } else if let Some(custom) = opts.trackers.take()
+            && !private
+        {
+            // qbt-rs: like qBittorrent's "automatically add these trackers": also to magnet links,
+            // not to private torrents, after the torrent's own.
+            let custom = TrackerList::from_strings(custom, opts.tracker_tiers.as_deref());
+            trackers.append(custom);
+        }
         // qbt-rs: created before the torrent so the first announces are recorded too.
         let tracker_statuses = TrackerStatuses::default();
         let peer_sources = crate::peer_source::PeerSources::default();
@@ -1872,7 +1892,7 @@ impl Session {
         let make_peer_rx = || {
             self.make_peer_rx(
                 info_hash,
-                trackers.clone(),
+                &trackers,
                 !opts.paused && !opts.list_only,
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
@@ -1894,9 +1914,11 @@ impl Session {
                     (metadata, peer_rx)
                 }
                 None => {
-                    let peer_rx = make_peer_rx().context(
-                        "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
-                    )?;
+                    let peer_rx = make_peer_rx()
+                        .filter(|_| self.has_peer_source(&trackers, &opts, &peer_sources))
+                        .context(
+                            "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
+                        )?;
                     let resolved_magnet = self
                         .resolve_magnet(info_hash, magnet_v2, peer_rx, &trackers, opts.peer_opts)
                         .await?;
@@ -2004,7 +2026,7 @@ impl Session {
                 id,
                 span,
                 info_hash,
-                trackers: parking_lot::RwLock::new(trackers.into_iter().collect()),
+                trackers: parking_lot::RwLock::new(trackers),
                 web_seeds: crate::web_seed::WebSeeds::new(web_seeds),
                 tracker_statuses: tracker_statuses.clone(),
                 spawner: self.spawner.clone(),
@@ -2198,26 +2220,9 @@ impl Session {
         announce: bool,
     ) -> Option<PeerStream> {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
-        let mut trackers = t.trackers();
-        if is_private && trackers.len() > 1 {
-            // qbt-rs: only the first one is used, so it has to be the .torrent file's first one
-            // (they are kept in a set, whose order is different every time).
-            let announce: Vec<url::Url> = t
-                .with_metadata(|m| torrent_from_bytes(m.torrent_bytes.clone()))
-                .and_then(|r| r)
-                .map(|torrent| {
-                    torrent
-                        .meta
-                        .iter_announce()
-                        .filter_map(|a| std::str::from_utf8(a.as_ref()).ok()?.parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            trackers.sort_by_key(|t| announce.iter().position(|a| a == t).unwrap_or(usize::MAX));
-        }
         self.make_peer_rx(
             t.info_hash(),
-            trackers,
+            &t.trackers(),
             announce,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
@@ -2227,13 +2232,43 @@ impl Session {
         )
     }
 
+    /// qbt-rs: whether there is any way to find peers for a magnet link's metadata.
+    fn has_peer_source(
+        &self,
+        trackers: &TrackerList,
+        opts: &AddTorrentOptions,
+        sources: &crate::peer_source::PeerSources,
+    ) -> bool {
+        use crate::peer_source::{FROM_DHT, FROM_LSD};
+        (self.dht.is_some() && !sources.is_disabled(FROM_DHT))
+            || (self.lsd.is_some() && !sources.is_disabled(FROM_LSD))
+            || opts.initial_peers.as_ref().is_some_and(|p| !p.is_empty())
+            || (!self.disable_trackers
+                && self
+                    .announce_list(trackers, false)
+                    .iter()
+                    .any(|t| t.is_supported()))
+    }
+
+    /// qbt-rs: the trackers to announce a torrent to: its own and the session's, which a private
+    /// torrent must not be told to.
+    fn announce_list(&self, trackers: &TrackerList, is_private: bool) -> TrackerList {
+        let mut list = trackers.clone();
+        if !is_private {
+            list.append(TrackerList::from_tiers(
+                self.trackers.iter().cloned().map(Some),
+            ));
+        }
+        list
+    }
+
     // Get a peer stream from both DHT and trackers.
     // qbt-rs: one more argument (tracker_statuses); same allowance as TrackerComms::start.
     #[allow(clippy::too_many_arguments)]
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
-        mut trackers: Vec<url::Url>,
+        trackers: &TrackerList,
         announce: bool,
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
@@ -2272,42 +2307,37 @@ impl Session {
             })
         };
 
-        if self.disable_trackers {
-            trackers.clear();
-        }
-
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
-        } else if !self.disable_trackers {
-            trackers.extend(self.trackers.iter().cloned());
-        }
-
-        let tracker_rx_stats = PeerRxTorrentInfo {
-            info_hash,
-            session: self.clone(),
-        };
-        let tracker_rx = TrackerComms::start(
-            info_hash,
-            self.peer_id,
-            trackers.into_iter().collect(),
-            Box::new(tracker_rx_stats),
-            force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            // qbt-rs: anonymous mode hides the client from public torrents' trackers (libtorrent
-            // keeps the real User-Agent for private trackers, some require it).
-            if self.anonymous_mode && !is_private {
-                self.anonymous_reqwest_client.clone()
-            } else {
-                self.reqwest_client.clone()
-            },
-            self.udp_tracker_client.clone(),
-            tracker_statuses,
-        )
-        .map(|rx| rx.inspect(tag(FROM_TRACKER)));
+        tracker_statuses.set_list(self.announce_list(trackers, is_private));
+        // qbt-rs: also when there are no trackers: some can be added while the torrent runs.
+        let tracker_rx = (!self.disable_trackers).then(|| {
+            TrackerComms::start(
+                info_hash,
+                self.peer_id,
+                Box::new(PeerRxTorrentInfo {
+                    info_hash,
+                    session: Arc::downgrade(self),
+                }),
+                force_tracker_interval,
+                // qbt-rs: BEP 27: only one tracker at a time, another one when it fails. (Peers
+                // of the one before stay connected, as in libtorrent.)
+                if is_private {
+                    Arc::new(RwLock::new(AnnounceRules::ONE_AT_A_TIME))
+                } else {
+                    self.announce_rules.clone()
+                },
+                self.announce_port().unwrap_or(4240),
+                // qbt-rs: anonymous mode hides the client from public torrents' trackers
+                // (libtorrent keeps the real User-Agent for private trackers, some require it).
+                if self.anonymous_mode && !is_private {
+                    self.anonymous_reqwest_client.clone()
+                } else {
+                    self.reqwest_client.clone()
+                },
+                self.udp_tracker_client.clone(),
+                tracker_statuses,
+            )
+            .inspect(tag(FROM_TRACKER))
+        });
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
@@ -2366,7 +2396,7 @@ impl Session {
     pub fn merge_trackers_into(
         self: &Arc<Self>,
         handle: &ManagedTorrentHandle,
-        trackers: impl IntoIterator<Item = url::Url>,
+        trackers: impl IntoIterator<Item = Tracker>,
         web_seeds: impl IntoIterator<Item = url::Url>,
         new_source_private: bool,
     ) -> bool {
@@ -2377,7 +2407,7 @@ impl Session {
         if private {
             return false;
         }
-        let mut list = handle.shared().trackers.read().clone();
+        let mut list = handle.trackers();
         list.extend(trackers);
         self.set_trackers(handle, list);
         for url in web_seeds {
@@ -2387,76 +2417,39 @@ impl Session {
     }
 
     /// qbt-rs: replace a torrent's trackers (qBittorrent's "Add trackers", "Edit tracker URL",
-    /// "Remove tracker"). Removed trackers stop before their next announce; added ones start
-    /// announcing right away when the torrent is running (also when it had no trackers before).
-    pub fn set_trackers(
-        self: &Arc<Self>,
-        handle: &ManagedTorrentHandle,
-        urls: impl IntoIterator<Item = url::Url>,
-    ) {
-        let statuses = handle.shared().tracker_statuses.clone();
-        let new: HashSet<url::Url> = urls.into_iter().collect();
-        let (added, removed) = {
-            let mut current = handle.shared().trackers.write();
-            let added: Vec<url::Url> = new.difference(&current).cloned().collect();
-            let removed: Vec<url::Url> = current.difference(&new).cloned().collect();
-            *current = new;
-            (added, removed)
-        };
-        for url in &removed {
-            statuses.remove(url);
-        }
-        if added.is_empty() {
-            return;
-        }
-        if self.disable_trackers {
-            for url in &added {
-                statuses.register(url);
-            }
-            return;
-        }
-        // A running tracker stream picks them up; otherwise (no stream, or stopped) start one.
-        let not_taken: Vec<url::Url> = added
-            .into_iter()
-            .filter(|url| !statuses.add(url.clone()))
-            .collect();
-        if not_taken.is_empty() {
-            return;
-        }
-        let Some(live) = handle.live() else {
-            return; // they are in the list and start with the torrent
-        };
+    /// "Remove tracker" and the tier changes). While the torrent runs, added ones start announcing
+    /// right away and removed ones stop. The list is saved in the background.
+    pub fn set_trackers(self: &Arc<Self>, handle: &ManagedTorrentHandle, list: TrackerList) {
         let is_private = handle
             .with_metadata(|m| m.info.info().private)
             .unwrap_or(false);
-        let Some(stream) = TrackerComms::start(
-            handle.info_hash(),
-            self.peer_id,
-            not_taken.into_iter().collect(),
-            Box::new(PeerRxTorrentInfo {
-                info_hash: handle.info_hash(),
-                session: self.clone(),
-            }),
-            handle.shared().options.force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            if self.anonymous_mode && !is_private {
-                self.anonymous_reqwest_client.clone()
-            } else {
-                self.reqwest_client.clone()
+        {
+            // Locked over both, so that two changes at once can't end up half and half.
+            let mut current = handle.shared().trackers.write();
+            if *current == list {
+                return;
+            }
+            handle
+                .shared()
+                .tracker_statuses
+                .set_list(self.announce_list(&list, is_private));
+            *current = list;
+        }
+        let (session, handle) = (self.clone(), handle.clone());
+        self.spawn(
+            debug_span!(parent: handle.shared().span.clone(), "save_trackers"),
+            "save_trackers",
+            async move {
+                session.try_update_persistence_metadata(&handle).await;
+                Ok(())
             },
-            self.udp_tracker_client.clone(),
-            statuses,
-        ) else {
-            return;
-        };
-        // Feed the peers into the running torrent; stop when it stops.
-        self.feed_live(
-            handle,
-            &live,
-            stream,
-            crate::peer_source::FROM_TRACKER,
-            "added_trackers",
         );
+    }
+
+    /// qbt-rs: which trackers public torrents announce to (libtorrent's `announce_to_all_trackers`
+    /// and `announce_to_all_tiers`). Counts from each torrent's next announce on, as there.
+    pub fn set_announce_rules(&self, rules: AnnounceRules) {
+        *self.announce_rules.write() = rules;
     }
 
     /// qbt-rs: turn DHT, PeX and LSD on or off for one torrent (qBittorrent's "Disable DHT / PeX /
@@ -2683,7 +2676,7 @@ impl Session {
         info_hash: Id20,
         info_hash_v2: Option<librqbit_core::Id32>,
         peer_rx: PeerStream,
-        trackers: &[url::Url],
+        trackers: &TrackerList,
         peer_opts: Option<PeerConnectionOptions>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
@@ -2950,12 +2943,16 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
 // Ad adapter for converting stats into the format that tracker_comms accepts.
 struct PeerRxTorrentInfo {
     info_hash: Id20,
-    session: Arc<Session>,
+    /// qbt-rs: weak, or the tracker stream would keep the session it runs in alive.
+    session: Weak<Session>,
 }
 
 impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
     fn get(&self) -> tracker_comms::TrackerCommsStats {
-        let mt = self.session.with_torrents(|torrents| {
+        let Some(session) = self.session.upgrade() else {
+            return Default::default();
+        };
+        let mt = session.with_torrents(|torrents| {
             for (_, mt) in torrents {
                 if mt.info_hash() == self.info_hash {
                     return Some(mt.clone());
@@ -3001,7 +2998,7 @@ mod tests {
     use itertools::Itertools;
     use librqbit_core::torrent_metainfo::{TorrentMetaV1, torrent_from_bytes};
 
-    use super::{is_bare_info_hash, torrent_file_from_info_bytes};
+    use super::{is_bare_info_hash, torrent_file_from_info_bytes, trackers_of_torrent};
 
     #[test]
     fn test_is_bare_info_hash() {
@@ -3036,7 +3033,7 @@ mod tests {
 
         let generated_torrent = torrent_file_from_info_bytes(
             parsed.info.raw_bytes.as_ref(),
-            &parsed_trackers,
+            &trackers_of_torrent(&parsed),
             &Vec::new(),
         )
         .unwrap();
@@ -3044,5 +3041,8 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+        let tiers = trackers_of_torrent(&parsed);
+        assert_eq!(tiers.tiers().len(), 2, "each in its own tier");
+        assert_eq!(trackers_of_torrent(&generated_parsed), tiers);
     }
 }

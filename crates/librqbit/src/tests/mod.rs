@@ -32,6 +32,7 @@ mod e2e_regressions;
 mod e2e_stream;
 mod e2e_super_seeding;
 mod e2e_tracker_status;
+mod e2e_tracker_tiers;
 mod e2e_v2;
 mod e2e_wasted;
 mod e2e_web_seed;

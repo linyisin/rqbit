@@ -113,7 +113,6 @@ async fn tracker_status() -> anyhow::Result<()> {
     let torrent = create_torrent(
         &file,
         CreateTorrentOptions {
-            trackers: vec![ok.clone(), fail.clone(), udp_url.clone(), dead.clone()],
             piece_length: Some(16 * 1024),
             ..Default::default()
         },
@@ -141,6 +140,13 @@ async fn tracker_status() -> anyhow::Result<()> {
             AddTorrent::from_bytes(torrent.as_bytes()?),
             Some(AddTorrentOptions {
                 overwrite: true,
+                // Each in a tier of its own, so all of them are used.
+                trackers: Some(vec![
+                    ok.clone(),
+                    fail.clone(),
+                    udp_url.clone(),
+                    dead.clone(),
+                ]),
                 ..Default::default()
             }),
         )

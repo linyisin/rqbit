@@ -52,7 +52,7 @@ async fn trackers_after_add(private: bool) -> anyhow::Result<Vec<String>> {
         .shared()
         .trackers
         .read()
-        .iter()
+        .urls()
         .map(|u| u.to_string())
         .collect();
     trackers.sort();

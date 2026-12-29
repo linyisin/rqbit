@@ -40,7 +40,9 @@ impl TorrentsTableRecord {
             SerializedTorrent {
                 info_hash: Id20::from_bytes(&self.info_hash).ok()?,
                 torrent_bytes: self.torrent_bytes.into(),
-                trackers: self.trackers.into_iter().collect(),
+                trackers: self.trackers,
+                // qbt-rs: not stored here; the .torrent file has them.
+                tracker_tiers: None,
                 output_folder: PathBuf::from(self.output_folder),
                 only_files: self
                     .only_files
@@ -109,10 +111,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .unwrap_or_default();
         // Read the locked fields first: their guards must not live across the await below.
         let trackers = torrent
-            .shared()
-            .trackers
-            .read()
-            .iter()
+            .trackers()
+            .urls()
             .map(|t| t.to_string())
             .collect::<Vec<_>>();
         let output_folder = torrent

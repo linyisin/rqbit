@@ -127,8 +127,10 @@ pub use torrent_state::{
     TorrentStatsState, V2_PIECE_LAYERS_MISSING,
 };
 pub use type_aliases::FileInfos;
-// qbt-rs: per-tracker status (see ManagedTorrent::tracker_statuses()).
-pub use tracker_comms::{TrackerStatus, TrackerStatusState, TrackerStatuses};
+// qbt-rs: per-tracker status (see ManagedTorrent::tracker_statuses()) and tracker tiers.
+pub use tracker_comms::{
+    AnnounceRules, Tracker, TrackerList, TrackerStatus, TrackerStatusState, TrackerStatuses,
+};
 // qbt-rs: protocol encryption policy (see mse.rs).
 pub use mse::EncryptionPolicy;
 pub use web_seed::{WebSeedStatus, WebSeeds};

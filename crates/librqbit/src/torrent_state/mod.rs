@@ -27,6 +27,7 @@
 //   - 2026-12-29: starting or pausing a torrent while it is checked always takes effect
 //     (on_check_done; start_torrent moved out of ManagedTorrent::start).
 //   - 2026-12-29: files whose names differ only in case don't share a file on Windows and macOS.
+//   - 2026-12-29: the trackers have an order and tiers (TrackerList), also when exported.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 pub mod initializing;
@@ -79,6 +80,7 @@ use crate::stream_connect::StreamConnector;
 use crate::torrent_state::stats::LiveStats;
 use crate::type_aliases::FileInfos;
 use crate::type_aliases::PeerStream;
+use tracker_comms::TrackerList;
 
 use initializing::TorrentStateInitializing;
 
@@ -250,7 +252,7 @@ pub struct ManagedTorrentShared {
     pub tracker_statuses: tracker_comms::TrackerStatuses,
     pub(crate) spawner: BlockingSpawner,
     /// qbt-rs: behind a lock, the list can change (Session::set_trackers).
-    pub trackers: parking_lot::RwLock<HashSet<url::Url>>,
+    pub trackers: parking_lot::RwLock<TrackerList>,
     /// qbt-rs: HTTP web seeds (BEP 19 "url-list") and what they are doing.
     pub web_seeds: crate::web_seed::WebSeeds,
     pub peer_id: Id20,
@@ -514,11 +516,9 @@ impl ManagedTorrent {
             Ok(out)
         }
         entries.insert(b"info".to_vec(), info_bytes.to_vec());
-        if let Some(first) = trackers.first() {
+        if let Some(first) = trackers.urls().next() {
             entries.insert(b"announce".to_vec(), encode(first.as_str())?);
-            // One tier per tracker: librqbit doesn't keep tiers, and every tracker is announced to.
-            let tiers: Vec<Vec<&str>> = trackers.iter().map(|t| vec![t.as_str()]).collect();
-            entries.insert(b"announce-list".to_vec(), encode(&tiers)?);
+            entries.insert(b"announce-list".to_vec(), encode(&trackers.tiers())?);
         }
         if !web_seeds.is_empty() {
             entries.insert(b"url-list".to_vec(), encode(&web_seeds)?);
@@ -533,11 +533,9 @@ impl ManagedTorrent {
         Ok(out.into())
     }
 
-    /// qbt-rs: the torrent's trackers, sorted.
-    pub fn trackers(&self) -> Vec<url::Url> {
-        let mut v: Vec<url::Url> = self.shared.trackers.read().iter().cloned().collect();
-        v.sort();
-        v
+    /// qbt-rs: the torrent's trackers with their tiers.
+    pub fn trackers(&self) -> TrackerList {
+        self.shared.trackers.read().clone()
     }
 
     /// Get the live state if the torrent is live.

@@ -19,20 +19,27 @@
 //     tracker is retried with libtorrent's back-off (a UDP tracker that had worked before used
 //     to wait its whole announce interval), a name that doesn't resolve shows as an error, and
 //     answers over 1 MiB are refused.
+//   - 2026-12-29: tiers (BEP 12): one schedule per torrent (TrackerComms::run, tracker_tiers.rs)
+//     instead of a loop per tracker. By default one tracker of every tier is used, the next one
+//     when it fails; before, all of them were.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::bail;
+use futures::FutureExt;
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::stream::FuturesUnordered;
+use parking_lot::RwLock;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::debug_span;
@@ -43,8 +50,10 @@ use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use crate::tracker_status::{
-    SCRAPE_INTERVAL, TrackerStatusState, TrackerStatuses, http_scrape_url, parse_http_scrape,
+    Changes, SCRAPE_INTERVAL, TrackerStatusState, TrackerStatuses, http_scrape_url,
+    parse_http_scrape,
 };
+use crate::tracker_tiers::{Action, AnnounceRules, Candidate, Plan, TrackerList, plan};
 use librqbit_core::hash_id::Id20;
 
 pub struct TrackerComms {
@@ -52,6 +61,8 @@ pub struct TrackerComms {
     peer_id: Id20,
     stats: Box<dyn TorrentStatsProvider>,
     force_tracker_interval: Option<Duration>,
+    /// qbt-rs: can change while running.
+    rules: SharedAnnounceRules,
     tx: Sender,
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
@@ -293,6 +304,9 @@ impl TorrentStatsProvider for () {
 
 type Sender = tokio::sync::mpsc::Sender<SocketAddr>;
 
+/// qbt-rs: the session's rules; a change counts from the next announce on.
+pub type SharedAnnounceRules = Arc<RwLock<AnnounceRules>>;
+
 enum SupportedTracker {
     Udp(Url),
     Http(Url),
@@ -378,185 +392,355 @@ async fn udp_tracker_to_socket_addrs(
     Ok(res)
 }
 
+/// qbt-rs: one tracker of a running torrent.
+struct ScheduledTracker {
+    /// An answer is for this one, not for a tracker with the same URL that was here before.
+    id: u64,
+    tracker: Arc<SupportedTracker>,
+    tier: u32,
+    events: AnnounceEvents,
+    /// Where a UDP tracker was last time.
+    udp_addrs: Option<UdpTrackerAddrs>,
+    /// In a row.
+    fails: u32,
+    updating: bool,
+    forced: bool,
+    due: Instant,
+    /// Not used, because others are (Action::Idle).
+    idle: bool,
+}
+
+/// qbt-rs: the trackers of a running torrent, in the order they are tried: by tier, and in every
+/// tier the failed ones last (BEP 12 moves the one that works to the front).
+#[derive(Default)]
+struct Schedule {
+    trackers: Vec<ScheduledTracker>,
+    last_id: u64,
+}
+
+impl Schedule {
+    fn sort(&mut self) {
+        self.trackers.sort_by_key(|t| (t.tier, t.fails > 0));
+    }
+
+    /// New trackers are due now; the others keep what is known about them.
+    fn set_list(&mut self, list: &TrackerList, now: Instant) {
+        let mut known: HashMap<Url, ScheduledTracker> = self
+            .trackers
+            .drain(..)
+            .map(|t| (t.tracker.url().clone(), t))
+            .collect();
+        for new in list.iter() {
+            if let Some(t) = known.remove(&new.url) {
+                self.trackers.push(ScheduledTracker {
+                    tier: new.tier,
+                    ..t
+                });
+            } else if let Some(tracker) = SupportedTracker::from_url(new.url.clone()) {
+                self.last_id += 1;
+                self.trackers.push(ScheduledTracker {
+                    id: self.last_id,
+                    tracker: Arc::new(tracker),
+                    tier: new.tier,
+                    events: AnnounceEvents::default(),
+                    udp_addrs: None,
+                    fails: 0,
+                    updating: false,
+                    forced: false,
+                    due: now,
+                    idle: false,
+                });
+            }
+        }
+        self.sort();
+    }
+
+    fn apply(&mut self, changes: &Changes, now: Instant) {
+        self.set_list(&changes.list, now);
+        for t in self.trackers.iter_mut().filter(|t| !t.updating) {
+            if changes.reannounce_all {
+                t.due = now;
+            }
+            t.forced |= changes.reannounce.contains(t.tracker.url());
+        }
+    }
+
+    fn plan(&self, now: Instant, rules: AnnounceRules) -> Plan {
+        let candidates = self.trackers.iter().map(|t| Candidate {
+            tier: t.tier,
+            failed: t.fails > 0,
+            updating: t.updating,
+            forced: t.forced,
+            due: t.due,
+        });
+        plan(candidates, now, rules)
+    }
+
+    /// Notes how an announce went. Returns when the next one is due, or `None` if the tracker was
+    /// removed meanwhile.
+    fn answered(
+        &mut self,
+        announced: &Announced,
+        stats: &TrackerCommsStats,
+        now: Instant,
+    ) -> Option<Instant> {
+        let i = self.trackers.iter().position(|t| t.id == announced.id)?;
+        let t = &mut self.trackers[i];
+        t.updating = false;
+        t.udp_addrs = announced.udp_addrs;
+        match announced.result {
+            Ok(interval) => {
+                t.fails = 0;
+                t.due = now + interval;
+                t.events.sent(announced.event);
+                t.events.observe(stats);
+                if t.events.completed_due(stats) {
+                    // It finished during the announce.
+                    t.due = now;
+                }
+            }
+            Err(_) => {
+                t.fails += 1;
+                t.due = now + retry_delay(t.fails);
+            }
+        }
+        let due = t.due;
+        if t.fails > 0 {
+            // Behind the ones that failed before it.
+            let failed = self.trackers.remove(i);
+            self.trackers.push(failed);
+        }
+        self.sort();
+        Some(due)
+    }
+
+    /// Looks whether the torrent has finished; "completed" is due then. Returns true once there
+    /// is nothing more to look for.
+    fn check_completed(&mut self, stats: &TrackerCommsStats, now: Instant) -> bool {
+        for t in &mut self.trackers {
+            t.events.observe(stats);
+            if t.events.started_sent && t.events.completed_due(stats) && !t.updating {
+                t.due = now;
+            }
+        }
+        matches!(stats.torrent_state, TrackerCommsStatsState::Live) && stats.is_completed()
+    }
+}
+
+/// qbt-rs: how an announce went.
+struct Announced {
+    id: u64,
+    tracker: Arc<SupportedTracker>,
+    event: AnnounceEvent,
+    udp_addrs: Option<UdpTrackerAddrs>,
+    /// The time until the next one.
+    result: anyhow::Result<Duration>,
+}
+
+/// qbt-rs: why TrackerComms looks at its schedule.
+enum Wake {
+    Changed,
+    Announced(Announced),
+    Timer,
+}
+
 impl TrackerComms {
+    /// Announces to the trackers in `statuses` (TrackerStatuses::set_list, also while running)
+    /// until the stream of the peers they return is dropped.
     // TODO: fix too many args
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         info_hash: Id20,
         peer_id: Id20,
-        trackers: HashSet<Url>,
         stats: Box<dyn TorrentStatsProvider>,
         force_interval: Option<Duration>,
+        rules: SharedAnnounceRules,
         announce_port: u16,
         reqwest_client: reqwest::Client,
         udp_client: UdpTrackerClient,
         // qbt-rs: filled in with each tracker's status as announces/scrapes happen.
         statuses: TrackerStatuses,
-    ) -> Option<BoxStream<'static, SocketAddr>> {
-        for t in &trackers {
-            statuses.register(t);
-        }
-        let trackers = trackers
-            .into_iter()
-            .filter_map(SupportedTracker::from_url)
-            .collect::<Vec<_>>();
-        if trackers.is_empty() {
-            debug!(?info_hash, "trackers list is empty");
-            return None;
-        }
-
-        tracing::trace!(?trackers);
-
+    ) -> BoxStream<'static, SocketAddr> {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<SocketAddr>(16);
 
         let s = async_stream::stream! {
-            use futures::StreamExt;
-            // qbt-rs: lets TrackerStatuses::add know trackers can be added to this stream.
-            let _running = statuses.running(None);
-            let added_signal = statuses.added_signal();
-            let comms = Arc::new(Self {
+            let mut changed = statuses.changed();
+            let comms = Self {
                 info_hash,
                 peer_id,
                 stats,
                 force_tracker_interval: force_interval,
+                rules,
                 tx,
                 announce_port,
                 reqwest_client,
                 key: rand::random(),
                 statuses,
-            });
-            let mut futures = FuturesUnordered::new();
-            for tracker in trackers {
-                futures.push(comms.add_tracker(tracker, &udp_client))
-            }
-            // qbt-rs: runs until dropped (the torrent stops); trackers can be added meanwhile.
+            };
+            let mut schedule = Schedule::default();
+            let mut work = FuturesUnordered::<BoxFuture<'_, Option<Announced>>>::new();
+            // Everything is due, whatever was asked for before.
+            let mut seen = u64::MAX;
+            let mut check_completed = Some(Instant::now() + COMPLETED_POLL_INTERVAL);
+            let mut wake = Wake::Changed;
+            // Runs until dropped (the torrent stops); trackers can be added meanwhile.
             loop {
-                tokio::select! {
-                    addr = rx.recv() => {
-                        if let Some(addr) = addr {
-                            yield addr;
+                let now = Instant::now();
+                match wake {
+                    Wake::Changed => {
+                        changed.mark_unchanged();
+                        let changes = comms.statuses.changes_since(seen);
+                        seen = changes.seen;
+                        schedule.apply(&changes, now);
+                    }
+                    Wake::Announced(announced) => {
+                        if comms.answered(&mut schedule, &announced, now) {
+                            work.push(comms.scrape(announced, &udp_client));
                         }
                     }
-                    e = futures.next(), if !futures.is_empty() => {
-                        if let Some(Err(e)) = e {
-                            debug!("error: {e}");
-                        }
+                    Wake::Timer => {}
+                }
+                if check_completed.is_some_and(|t| t <= now) {
+                    let finished = schedule.check_completed(&comms.stats.get(), now);
+                    check_completed = (!finished).then(|| now + COMPLETED_POLL_INTERVAL);
+                }
+                let next = comms.announce_due(&mut schedule, &mut work, &udp_client, now);
+                let until = [next, check_completed].into_iter().flatten().min();
+                let timer = async {
+                    match until {
+                        Some(t) => tokio::time::sleep_until(t.into()).await,
+                        None => std::future::pending().await,
                     }
-                    _ = added_signal.notified() => {
-                        for url in comms.statuses.take_added() {
-                            if let Some(t) = SupportedTracker::from_url(url) {
-                                futures.push(comms.add_tracker(t, &udp_client));
+                };
+                tokio::pin!(timer);
+                wake = loop {
+                    tokio::select! {
+                        addr = rx.recv() => {
+                            if let Some(addr) = addr {
+                                yield addr;
                             }
                         }
+                        done = work.next(), if !work.is_empty() => {
+                            // A scrape changes nothing here.
+                            if let Some(Some(announced)) = done {
+                                break Wake::Announced(announced);
+                            }
+                        }
+                        // The sender is in `comms`.
+                        _ = changed.changed() => break Wake::Changed,
+                        _ = &mut timer => break Wake::Timer,
                     }
-                }
+                };
             }
         };
 
-        Some(s.boxed())
+        s.boxed()
     }
 
-    fn add_tracker(
-        &self,
-        tracker: SupportedTracker,
-        udp_client: &UdpTrackerClient,
-    ) -> impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send + use<'_> {
-        let span = debug_span!(parent: None, "tracker", ?tracker, info_hash = ?self.info_hash);
-        self.monitor_tracker(tracker, udp_client.clone())
-            .instrument(span)
-    }
-
-    /// qbt-rs: wait until the torrent finishes downloading ("completed" is due). Never returns
-    /// once it was sent or isn't going to be (the torrent was complete when it started).
-    async fn wait_completed(&self, events: &mut AnnounceEvents) {
-        while !events.complete_sent {
-            tokio::time::sleep(COMPLETED_POLL_INTERVAL).await;
-            let stats = self.stats.get();
-            events.observe(&stats);
-            if events.completed_due(&stats) {
-                return;
+    /// qbt-rs: starts the announces that are due; returns when to look again.
+    fn announce_due<'a>(
+        &'a self,
+        schedule: &mut Schedule,
+        work: &mut FuturesUnordered<BoxFuture<'a, Option<Announced>>>,
+        udp_client: &'a UdpTrackerClient,
+        now: Instant,
+    ) -> Option<Instant> {
+        let plan = schedule.plan(now, *self.rules.read());
+        for (t, action) in schedule.trackers.iter_mut().zip(plan.actions) {
+            let was_idle = std::mem::replace(&mut t.idle, action == Action::Idle);
+            let url = t.tracker.url();
+            match action {
+                Action::Announce => {
+                    t.updating = true;
+                    t.forced = false;
+                    self.statuses
+                        .update(url, |s| s.state = TrackerStatusState::Updating);
+                    let event = t.events.next(&self.stats.get());
+                    let (id, tracker, addrs) = (t.id, t.tracker.clone(), t.udp_addrs);
+                    work.push(self.announce(id, tracker, event, addrs, udp_client));
+                }
+                Action::Wait if was_idle && !t.updating => {
+                    let due = Some(t.due);
+                    self.statuses.update(url, |s| s.next_announce = due);
+                }
+                Action::Idle if !was_idle => {
+                    self.statuses.update(url, |s| s.next_announce = None);
+                }
+                Action::Wait | Action::Idle => {}
             }
         }
-        std::future::pending::<()>().await
+        plan.next
     }
 
-    /// qbt-rs: wait for a reannounce meant for this tracker (or its removal).
-    async fn wait_reannounce(&self, url: &Url, rx: &mut tokio::sync::watch::Receiver<u64>) {
-        loop {
-            if rx.changed().await.is_err() {
-                std::future::pending::<()>().await;
+    /// qbt-rs: returns whether the tracker answered and is still in the list.
+    fn answered(&self, schedule: &mut Schedule, announced: &Announced, now: Instant) -> bool {
+        let Some(due) = schedule.answered(announced, &self.stats.get(), now) else {
+            return false;
+        };
+        self.statuses.update(announced.tracker.url(), |s| {
+            s.next_announce = Some(due);
+            if let Err(e) = &announced.result {
+                s.state = error_state(e);
+                s.message = Some(error_message(e));
             }
-            if self.statuses.reannounce_applies(url) {
-                return;
-            }
-        }
+        });
+        announced.result.is_ok()
     }
 
-    /// qbt-rs: announces to one tracker until it is removed (or the stream is dropped).
-    async fn monitor_tracker(
-        &self,
-        tracker: SupportedTracker,
-        udp_client: UdpTrackerClient,
-    ) -> anyhow::Result<()> {
-        let url = tracker.url();
-        let _running = self.statuses.running(Some(url));
-        let mut reannounce = self.statuses.reannounce_signal();
-        let mut events = AnnounceEvents::default();
-        let mut udp_addrs = None;
-        let mut fails = 0;
-        loop {
-            // Removed while running.
-            if self.statuses.leave_if_removed(url) {
-                return Ok(());
-            }
-            reannounce.mark_unchanged();
-            self.statuses
-                .update(url, |s| s.state = TrackerStatusState::Updating);
-            let event = events.next(&self.stats.get());
-            // Boxed: a tracker waits for its next announce nearly all the time, and shouldn't hold
-            // the memory of a whole HTTP request meanwhile.
-            let result = match &tracker {
-                SupportedTracker::Http(url) => Box::pin(self.announce_http(url, event)).await,
+    fn span(&self, tracker: &SupportedTracker) -> tracing::Span {
+        debug_span!(parent: None, "tracker", ?tracker, info_hash = ?self.info_hash)
+    }
+
+    fn announce<'a>(
+        &'a self,
+        id: u64,
+        tracker: Arc<SupportedTracker>,
+        event: AnnounceEvent,
+        mut udp_addrs: Option<UdpTrackerAddrs>,
+        udp_client: &'a UdpTrackerClient,
+    ) -> BoxFuture<'a, Option<Announced>> {
+        let span = self.span(&tracker);
+        async move {
+            let result = match &*tracker {
+                SupportedTracker::Http(url) => self.announce_http(url, event).await,
                 SupportedTracker::Udp(url) => {
-                    Box::pin(self.announce_udp(url, &udp_client, &mut udp_addrs, event)).await
+                    self.announce_udp(url, udp_client, &mut udp_addrs, event)
+                        .await
                 }
             };
-            let worked = result.is_ok();
-            let wait = match result {
-                Ok(interval) => {
-                    fails = 0;
-                    events.sent(event);
-                    self.force_tracker_interval.unwrap_or(interval)
-                }
-                Err(e) => {
-                    fails += 1;
-                    self.statuses.update(url, |s| {
-                        s.state = error_state(&e);
-                        s.message = Some(error_message(&e));
-                    });
-                    let wait = retry_delay(fails);
-                    debug!(retry_in = ?wait, "announce failed: {e:#}");
-                    wait
-                }
-            };
-            self.statuses.update(url, |s| {
-                s.next_announce = Some(std::time::Instant::now() + wait)
-            });
-            if worked {
-                match (&tracker, udp_addrs) {
-                    (SupportedTracker::Http(url), _) => Box::pin(self.maybe_scrape_http(url)).await,
-                    (SupportedTracker::Udp(url), Some(addrs)) => {
-                        Box::pin(self.maybe_scrape_udp(url, addrs.first(), &udp_client)).await
-                    }
-                    _ => {}
-                }
+            if let Err(e) = &result {
+                debug!("announce failed: {e:#}");
             }
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.wait_reannounce(url, &mut reannounce) => debug!("forced reannounce"),
-                _ = self.wait_completed(&mut events) => debug!("finished, announcing completed"),
-            }
+            Some(Announced {
+                id,
+                tracker,
+                event,
+                udp_addrs,
+                result: result.map(|interval| self.force_tracker_interval.unwrap_or(interval)),
+            })
         }
+        .instrument(span)
+        .boxed()
+    }
+
+    fn scrape<'a>(
+        &'a self,
+        announced: Announced,
+        udp_client: &'a UdpTrackerClient,
+    ) -> BoxFuture<'a, Option<Announced>> {
+        let span = self.span(&announced.tracker);
+        async move {
+            match (&*announced.tracker, announced.udp_addrs) {
+                (SupportedTracker::Http(url), _) => self.maybe_scrape_http(url).await,
+                (SupportedTracker::Udp(url), Some(addrs)) => {
+                    self.maybe_scrape_udp(url, addrs.first(), udp_client).await
+                }
+                (SupportedTracker::Udp(_), None) => {}
+            }
+            None
+        }
+        .instrument(span)
+        .boxed()
     }
 
     async fn announce_http(
@@ -879,5 +1063,180 @@ mod announce_event_tests {
             e.next(&stats(TrackerCommsStatsState::Paused, 10)),
             AnnounceEvent::Stopped
         );
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn url(name: &str) -> Url {
+        Url::parse(&format!("http://{name}.example/announce")).unwrap()
+    }
+
+    fn tiers(tiers: &[&[&str]]) -> TrackerList {
+        TrackerList::from_tiers(tiers.iter().map(|t| t.iter().map(|n| url(n))))
+    }
+
+    fn running() -> TrackerCommsStats {
+        TrackerCommsStats {
+            total_bytes: 100,
+            torrent_state: TrackerCommsStatsState::Live,
+            ..Default::default()
+        }
+    }
+
+    impl Schedule {
+        fn order(&self) -> String {
+            let name = |t: &ScheduledTracker| t.tracker.url().host_str().unwrap()[..1].to_owned();
+            self.trackers.iter().map(name).collect()
+        }
+
+        /// Starts what is due, like TrackerComms::announce_due.
+        fn start(&mut self, now: Instant) -> Vec<Announced> {
+            let actions = self.plan(now, AnnounceRules::default()).actions;
+            let mut started = Vec::new();
+            for (t, action) in self.trackers.iter_mut().zip(actions) {
+                if action == Action::Announce {
+                    t.updating = true;
+                    t.forced = false;
+                    started.push(Announced {
+                        id: t.id,
+                        tracker: t.tracker.clone(),
+                        event: t.events.next(&running()),
+                        udp_addrs: None,
+                        result: Ok(Duration::from_secs(1800)),
+                    });
+                }
+            }
+            started
+        }
+    }
+
+    fn name(a: &Announced) -> &str {
+        &a.tracker.url().host_str().unwrap()[..1]
+    }
+
+    #[test]
+    fn a_failed_tracker_is_replaced_and_the_one_that_works_stays() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        s.set_list(&tiers(&[&["a", "b", "c"], &["d"]]), now);
+        let mut started = s.start(now);
+        assert_eq!(started.iter().map(name).collect::<String>(), "ad");
+        assert!(s.start(now).is_empty(), "waiting for the answers");
+        started[0].result = Err(anyhow::anyhow!("down"));
+        let retry = s.answered(&started[0], &running(), now);
+        assert_eq!(retry, Some(now + retry_delay(1)));
+        s.answered(&started[1], &running(), now);
+        assert_eq!(s.order(), "bcad");
+
+        // The next one in the tier takes over at once, and fails too; then the third works.
+        for (expected, works, order) in [("b", false, "cabd"), ("c", true, "cabd")] {
+            let mut started = s.start(now);
+            assert_eq!(started.iter().map(name).collect::<String>(), expected);
+            if !works {
+                started[0].result = Err(anyhow::anyhow!("down"));
+            }
+            s.answered(&started[0], &running(), now);
+            assert_eq!(s.order(), order);
+        }
+        // The failed ones are left alone from now on.
+        let later = now + Duration::from_secs(1000);
+        assert!(s.start(later).is_empty());
+        let next = s.plan(later, AnnounceRules::default()).next;
+        assert_eq!(next, Some(now + Duration::from_secs(1800)));
+    }
+
+    #[test]
+    fn a_tracker_that_works_again_comes_first() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        s.set_list(&tiers(&[&["a", "b"]]), now);
+        for _ in 0..2 {
+            let mut started = s.start(now);
+            started[0].result = Err(anyhow::anyhow!("down"));
+            s.answered(&started[0], &running(), now);
+        }
+        assert_eq!(s.order(), "ab");
+        // Both are tried again; the second one works.
+        let later = now + Duration::from_secs(60);
+        let mut started = s.start(later);
+        assert_eq!(started.len(), 2);
+        started[0].result = Err(anyhow::anyhow!("still down"));
+        s.answered(&started[0], &running(), later);
+        s.answered(&started[1], &running(), later);
+        assert_eq!(s.order(), "ba");
+    }
+
+    #[test]
+    fn changing_the_list_keeps_what_is_known() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        s.set_list(&tiers(&[&["a"], &["b"]]), now);
+        let started = s.start(now);
+        s.answered(&started[0], &running(), now);
+        // b is asked while it is removed and added back: its old answer doesn't count.
+        s.set_list(&tiers(&[&["a"]]), now);
+        s.set_list(&tiers(&[&["c"], &["b"], &["a"]]), now);
+        assert_eq!(s.answered(&started[1], &running(), now), None);
+        let started = s.start(now);
+        assert_eq!(started.iter().map(name).collect::<String>(), "cb");
+        assert!(started.iter().all(|a| a.event == AnnounceEvent::Started));
+        // Moved to the same tier: the first one is enough.
+        for a in &started {
+            s.answered(a, &running(), now);
+        }
+        s.set_list(&tiers(&[&["c", "a", "b"]]), now);
+        let plan = s.plan(now, AnnounceRules::default());
+        assert_eq!(plan.actions, [Action::Wait, Action::Idle, Action::Idle]);
+    }
+
+    #[test]
+    fn reannounce_to_all_or_to_some() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        let list = tiers(&[&["a", "b"], &["c"]]);
+        s.set_list(&list, now);
+        for a in s.start(now) {
+            s.answered(&a, &running(), now);
+        }
+        let changes = |all, some: &[&str]| Changes {
+            seen: 0,
+            list: list.clone(),
+            reannounce_all: all,
+            reannounce: some.iter().map(|n| url(n)).collect::<HashSet<_>>(),
+        };
+        s.apply(&changes(true, &[]), now);
+        let started = s.start(now);
+        assert_eq!(started.iter().map(name).collect::<String>(), "ac");
+        for a in &started {
+            s.answered(a, &running(), now);
+        }
+        s.apply(&changes(false, &["b"]), now);
+        let started = s.start(now);
+        assert_eq!(started.iter().map(name).collect::<String>(), "b");
+        s.answered(&started[0], &running(), now);
+        assert!(s.start(now).is_empty(), "once");
+    }
+
+    #[test]
+    fn completed_goes_to_the_trackers_in_use_right_away() {
+        let now = Instant::now();
+        let mut s = Schedule::default();
+        s.set_list(&tiers(&[&["a", "b"], &["c"]]), now);
+        let started = s.start(now);
+        s.answered(&started[0], &running(), now);
+        assert!(!s.check_completed(&running(), now));
+        let finished = TrackerCommsStats {
+            downloaded_bytes: 100,
+            ..running()
+        };
+        assert!(s.check_completed(&finished, now));
+        assert_eq!(s.start(now).iter().map(name).collect::<String>(), "a");
+        // c was being asked when it finished.
+        assert_eq!(s.answered(&started[1], &finished, now), Some(now));
+        assert_eq!(s.start(now).iter().map(name).collect::<String>(), "c");
     }
 }

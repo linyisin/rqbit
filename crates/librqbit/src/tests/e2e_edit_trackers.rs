@@ -17,7 +17,9 @@ use tokio::{
 };
 
 use super::e2e_fast_extension::{poll, seeder};
-use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions, TrackerStatusState};
+use crate::{
+    AddTorrent, AddTorrentOptions, Session, SessionOptions, TrackerList, TrackerStatusState,
+};
 
 type Counts = Arc<Mutex<HashMap<String, usize>>>;
 
@@ -80,6 +82,8 @@ async fn edit_trackers() -> anyhow::Result<()> {
     let url =
         |name: &str| url::Url::parse(&format!("http://127.0.0.1:{port}/{name}/announce")).unwrap();
 
+    let list = |names: &[&str]| TrackerList::from_tiers(names.iter().map(|n| Some(url(n))));
+
     let dir = tempfile::TempDir::with_prefix("rqbit_edit_trackers").unwrap();
     let session = Session::new_with_opts(
         dir.path().to_owned(),
@@ -107,9 +111,9 @@ async fn edit_trackers() -> anyhow::Result<()> {
     .await?;
     assert!(handle.trackers().is_empty());
 
-    // Added while running, with no tracker stream yet: announces and finds the seeder.
-    session.set_trackers(&handle, [url("a")]);
-    assert_eq!(handle.trackers(), vec![url("a")]);
+    // Added while running, when there was none: announces and finds the seeder.
+    session.set_trackers(&handle, list(&["a"]));
+    assert_eq!(handle.trackers(), list(&["a"]));
     timeout(Duration::from_secs(20), handle.wait_until_completed())
         .await
         .context("download through the added tracker")??;
@@ -123,7 +127,7 @@ async fn edit_trackers() -> anyhow::Result<()> {
     .await?;
 
     // Another one, picked up by the running stream.
-    session.set_trackers(&handle, [url("a"), url("b")]);
+    session.set_trackers(&handle, list(&["a", "b"]));
     poll("b announced", Duration::from_secs(10), || {
         (count("b") >= 1).then_some(())
     })
@@ -140,7 +144,7 @@ async fn edit_trackers() -> anyhow::Result<()> {
     assert_eq!(count("a"), a, "a wasn't selected");
 
     // Removed: gone from the list, and it doesn't announce any more.
-    session.set_trackers(&handle, [url("b")]);
+    session.set_trackers(&handle, list(&["b"]));
     assert!(
         handle
             .tracker_statuses()
@@ -164,7 +168,7 @@ async fn edit_trackers() -> anyhow::Result<()> {
     );
 
     // Added back: announces again.
-    session.set_trackers(&handle, [url("a"), url("b")]);
+    session.set_trackers(&handle, list(&["a", "b"]));
     poll("a is back", Duration::from_secs(10), || {
         (count("a") > a).then_some(())
     })

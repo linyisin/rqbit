@@ -10,7 +10,7 @@ use tokio::time::timeout;
 
 use crate::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, Session,
-    SessionOptions, create_torrent,
+    SessionOptions, TrackerList, create_torrent,
     spawn_utils::BlockingSpawner,
     tests::test_util::{create_new_file_with_random_content, setup_test_logging},
 };
@@ -78,7 +78,7 @@ async fn merge_trackers() -> anyhow::Result<()> {
         .await?;
     assert!(matches!(r, AddTorrentResponse::AlreadyManaged(..)));
     assert_eq!(
-        names(handle.trackers()),
+        names(handle.trackers().urls().cloned()),
         names(["http://a.invalid/announce".parse()?])
     );
     assert!(handle.web_seeds().is_empty());
@@ -96,7 +96,7 @@ async fn merge_trackers() -> anyhow::Result<()> {
         .await?;
     assert!(matches!(r, AddTorrentResponse::AlreadyManaged(..)));
     assert_eq!(
-        names(handle.trackers()),
+        names(handle.trackers().urls().cloned()),
         names([
             "http://a.invalid/announce".parse()?,
             "http://b.invalid/announce".parse()?
@@ -108,7 +108,7 @@ async fn merge_trackers() -> anyhow::Result<()> {
     // A private source is never merged.
     assert!(!session.merge_trackers_into(
         &handle,
-        ["http://p.invalid/announce".parse()?],
+        TrackerList::from_strings(["http://p.invalid/announce"], None),
         [],
         true
     ));
