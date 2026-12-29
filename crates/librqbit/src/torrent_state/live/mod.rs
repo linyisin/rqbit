@@ -55,6 +55,8 @@
 //   - 2026-12-29: the speed estimators get one snapshot a second, not ten.
 //   - 2026-12-29: less disk work: received data goes through a PieceWriter; what a peer is
 //     downloading from us is loaded in larger parts (UPLOAD_READ_AHEAD).
+//   - 2026-12-29: being unchoked wakes the requester (more_pieces_notify, was on_bitfield_notify).
+//     After the allowed fast pieces it slept for up to 5 s.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -622,7 +624,7 @@ impl TorrentStateLive {
         let handler = PeerHandler {
             addr: checked_peer.addr,
             incoming: true,
-            on_bitfield_notify: Default::default(),
+            more_pieces_notify: Default::default(),
             pex_started: AtomicBool::new(false),
             read_ahead: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
@@ -690,7 +692,7 @@ impl TorrentStateLive {
         let handler = PeerHandler {
             addr,
             incoming: false,
-            on_bitfield_notify: Default::default(),
+            more_pieces_notify: Default::default(),
             pex_started: AtomicBool::new(false),
             read_ahead: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
@@ -1840,7 +1842,8 @@ struct PeerHandler {
 
     // This is used to unpause chunk requester once the bitfield
     // is received.
-    on_bitfield_notify: Notify,
+    /// qbt-rs: more of the peer's pieces can be requested: it announced some, or unchoked us.
+    more_pieces_notify: Notify,
 
     /// qbt-rs: the part of the torrent the disk was last told to load for this peer.
     read_ahead: Mutex<std::ops::Range<u64>>,
@@ -1890,7 +1893,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::Bitfield(..) | Message::HaveAll | Message::HaveNone
         ) && !self.first_message_received.swap(true, Ordering::Relaxed)
         {
-            self.on_bitfield_notify.notify_waiters();
+            self.more_pieces_notify.notify_waiters();
             self.state.super_seed_fill(self.addr);
         }
 
@@ -2590,7 +2593,7 @@ impl PeerHandler {
                     debug!("peer has full torrent");
                 }
             });
-        self.on_bitfield_notify.notify_waiters();
+        self.more_pieces_notify.notify_waiters();
         // qbt-rs: super seeding: the peer finished one of the pieces we announced to it, so it
         // gets the next one (libtorrent's incoming_have).
         let superseeded = self
@@ -2623,7 +2626,7 @@ impl PeerHandler {
         self.state
             .peers
             .update_bitfield(self.addr, bf, self.state.lengths.total_pieces() as usize);
-        self.on_bitfield_notify.notify_waiters();
+        self.more_pieces_notify.notify_waiters();
         self.state.super_seed_fill(self.addr);
         Ok(())
     }
@@ -2641,7 +2644,7 @@ impl PeerHandler {
     }
 
     async fn wait_for_bitfield(&self) {
-        self.wait_for_any_notify(&self.on_bitfield_notify, || {
+        self.wait_for_any_notify(&self.more_pieces_notify, || {
             self.state
                 .peers
                 .with_live(self.addr, |live| !live.bitfield.is_empty())
@@ -2725,8 +2728,8 @@ impl PeerHandler {
 
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             // qbt-rs: also wake up when this peer announces a piece (e.g. a super seeder showing
-            // the next one), instead of waiting for the 5 s timer.
-            let peer_has_new = self.on_bitfield_notify.notified();
+            // the next one) or unchokes us, instead of waiting for the 5 s timer.
+            let peer_has_new = self.more_pieces_notify.notified();
             let next = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
@@ -2900,6 +2903,9 @@ impl PeerHandler {
         self.counters
             .set_conn_flag(peer::stats::atomic::conn_flags::REMOTE_UNCHOKED, true);
         self.notify_request_slots_changed();
+        // qbt-rs: having used up the allowed fast pieces, the requester waits for more pieces, not
+        // for a request slot.
+        self.more_pieces_notify.notify_waiters();
     }
 
     async fn on_received_piece(&self, piece: Piece<ByteBuf<'_>>) -> anyhow::Result<()> {
@@ -3116,7 +3122,7 @@ impl PeerHandler {
             s.fill(true);
         }
         self.state.peers.update_bitfield(self.addr, bf, total);
-        self.on_bitfield_notify.notify_waiters();
+        self.more_pieces_notify.notify_waiters();
         self.state.super_seed_fill(self.addr);
         Ok(())
     }
@@ -3194,6 +3200,7 @@ impl PeerHandler {
                 }
             });
         self.notify_request_slots_changed();
+        self.more_pieces_notify.notify_waiters();
         Ok(())
     }
 

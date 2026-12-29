@@ -203,6 +203,23 @@ async fn allowed_fast() -> anyhow::Result<()> {
     );
     assert_eq!(live.unchoked_peers(), 1);
 
+    // Unchoked, it goes on right away (it used to sleep for up to 5 s, which had 4 left here).
+    let b = poll(
+        "choked leecher at the seeder",
+        Duration::from_secs(5),
+        || {
+            live.choke_candidates()
+                .iter()
+                .find(|(_, c)| matches!(c.state, ChokeState::Choked))
+                .map(|(addr, _)| *addr)
+        },
+    )
+    .await?;
+    live.set_choke_state(b, ChokeState::Unchoked, false);
+    timeout(Duration::from_millis(2500), b_handle.wait_until_completed())
+        .await
+        .context("an unchoked peer must not wait")??;
+
     b_session.stop().await;
     a_session.stop().await;
     drop(a_handle);
