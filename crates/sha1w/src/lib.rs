@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-29: the crypto-hash hashers are
+// Send on macOS too.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 // Wrapper for sha1/sha256 libraries to be able to swap them easily,
 // e.g. to measure performance, or change implementations depending on platform.
 //
@@ -38,6 +42,13 @@ mod crypto_hash_impl {
         inner: crypto_hash::Hasher,
     }
 
+    // SAFETY: on macOS the hasher is a pointer to a CommonCrypto context on the heap, which is
+    // only a raw pointer to Rust and therefore not Send. Nothing else has that pointer (the
+    // type can't be cloned), and CommonCrypto keeps no state per thread, so the hasher may move
+    // to another thread. It isn't Sync.
+    #[cfg(target_os = "macos")]
+    unsafe impl Send for Sha1CryptoHash {}
+
     impl ISha1 for Sha1CryptoHash {
         fn new() -> Self {
             Self {
@@ -62,6 +73,10 @@ mod crypto_hash_impl {
     pub struct Sha256CryptoHash {
         inner: crypto_hash::Hasher,
     }
+
+    // SAFETY: as for Sha1CryptoHash.
+    #[cfg(target_os = "macos")]
+    unsafe impl Send for Sha256CryptoHash {}
 
     impl ISha256 for Sha256CryptoHash {
         fn new() -> Self {
