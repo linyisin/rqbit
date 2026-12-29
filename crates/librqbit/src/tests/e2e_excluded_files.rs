@@ -108,7 +108,8 @@ async fn excluded_file_names() -> anyhow::Result<()> {
         Some(vec![
             "README".to_string(),
             "movie.mkv".to_string(),
-            "setup.".to_string()
+            // Windows drops the dot when the file is created.
+            if cfg!(windows) { "setup" } else { "setup." }.to_string()
         ])
     );
     // Files without an extension ("README", and "setup." whose dot is the last character).

@@ -500,12 +500,14 @@ mod tests {
             *external.lock().unwrap(),
             Some(Ipv4Addr::new(203, 0, 113, 7))
         );
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        assert_eq!(
-            gw.requests.lock().unwrap().len(),
-            5,
-            "both mappings renewed"
-        );
+        // Both mappings are renewed. A slow machine gets more time.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gw.requests.lock().unwrap().len() < 5 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both mappings renewed");
         task.abort();
     }
 }

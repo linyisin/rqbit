@@ -59,7 +59,13 @@ pub(crate) fn files_in_range(
 /// (resolve_duplicate_filenames). Without this both would be written to one file on disk.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn resolve_name_collisions(file_infos: &mut [FileInfo]) {
-    let key = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
+    // By components: Windows takes both "/" and "\\".
+    let key = |p: &std::path::Path| {
+        p.iter()
+            .map(|c| c.to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     // Folders first: a file can't have the name of a folder either.
     let mut taken: HashSet<String> = file_infos
         .iter()
