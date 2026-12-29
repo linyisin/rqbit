@@ -153,7 +153,8 @@ impl PieceWriter {
 
     fn clear_run(&mut self) {
         BUFFERED.fetch_sub(self.run.len(), Ordering::Relaxed);
-        self.run.clear();
+        // Not clear(): that keeps the memory, which then nobody counts.
+        self.run = Vec::new();
     }
 }
 
@@ -486,7 +487,7 @@ mod tests {
         let before = BUFFERED.load(Ordering::Relaxed);
         assert!(before >= writer.run.len());
         writer.clear_run();
-        assert!(writer.run.is_empty());
+        assert_eq!(writer.run.capacity(), 0);
         drop(writer);
         assert_eq!(f.accesses(), (0, 0));
     }

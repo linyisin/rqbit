@@ -1,10 +1,14 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-29: the state is also saved when
+// the DHT is stopped, so that the interval can be long.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 // TODO: this now stores only the routing table, but we also need AT LEAST the same socket address...
 
 use anyhow::Context;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use librqbit_core::directories::get_configuration_directory;
-use librqbit_core::spawn_utils::spawn_with_cancel;
+use librqbit_core::spawn_utils::spawn;
 use librqbit_dualstack_sockets::BindDevice;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -171,37 +175,39 @@ impl PersistentDht {
                 ..Default::default()
             };
             let dht = DhtState::with_config(dht_config).await?;
-            spawn_with_cancel::<anyhow::Error>(
-                debug_span!("dht_persistence"),
-                "dht_persistence",
-                dht.cancellation_token().clone(),
-                {
-                    let dht = dht.clone();
-                    let dump_interval = persistence_config
-                        .dump_interval
-                        .unwrap_or_else(|| Duration::from_secs(60));
-                    async move {
-                        let tempfile_name = {
-                            let file_name = format!("dht.json.tmp.{}", std::process::id());
-                            let mut tmp = config_filename.clone();
-                            tmp.set_file_name(file_name);
-                            tmp
+            // qbt-rs: watches for the cancellation itself, to save once more.
+            spawn::<anyhow::Error>(debug_span!("dht_persistence"), "dht_persistence", {
+                let dht = dht.clone();
+                let dump_interval = persistence_config
+                    .dump_interval
+                    .unwrap_or_else(|| Duration::from_secs(60));
+                async move {
+                    let tempfile_name = {
+                        let file_name = format!("dht.json.tmp.{}", std::process::id());
+                        let mut tmp = config_filename.clone();
+                        tmp.set_file_name(file_name);
+                        tmp
+                    };
+
+                    loop {
+                        trace!("sleeping for {:?}", &dump_interval);
+                        let stopped = tokio::select! {
+                            _ = tokio::time::sleep(dump_interval) => false,
+                            _ = dht.cancellation_token().cancelled() => true,
                         };
 
-                        loop {
-                            trace!("sleeping for {:?}", &dump_interval);
-                            tokio::time::sleep(dump_interval).await;
-
-                            match dump_dht(&dht, &config_filename, &tempfile_name) {
-                                Ok(_) => trace!(filename=?config_filename, "dumped DHT"),
-                                Err(e) => {
-                                    error!(filename=?config_filename, "error dumping DHT: {:#}", e)
-                                }
+                        match dump_dht(&dht, &config_filename, &tempfile_name) {
+                            Ok(_) => trace!(filename=?config_filename, "dumped DHT"),
+                            Err(e) => {
+                                error!(filename=?config_filename, "error dumping DHT: {:#}", e)
                             }
                         }
+                        if stopped {
+                            return Ok(());
+                        }
                     }
-                },
-            );
+                }
+            });
 
             Ok(dht)
         }
@@ -212,6 +218,39 @@ impl PersistentDht {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // qbt-rs
+    #[tokio::test]
+    async fn state_is_saved_when_stopped_before_the_first_interval() {
+        let dir = std::env::temp_dir().join(format!("rqbit_dht_stop_{}", std::process::id()));
+        let file = dir.join("dht.json");
+        let token = CancellationToken::new();
+        let dht = PersistentDht::create(
+            DhtPersistenceConfig {
+                dump_interval: Some(Duration::from_secs(3600)),
+                config_filename: Some(file.clone()),
+            },
+            None,
+            true,
+            Some(vec![]),
+            Some(token.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!file.exists());
+        token.cancel();
+        for _ in 0..100 {
+            if file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let saved = file.exists();
+        drop(dht);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(saved);
+    }
 
     #[test]
     fn no_port_no_stored_v6() {
