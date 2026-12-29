@@ -405,6 +405,8 @@ struct ScheduledTracker {
     fails: u32,
     updating: bool,
     forced: bool,
+    /// A reannounce was asked for during an announce: another one follows it.
+    again: bool,
     due: Instant,
     /// Not used, because others are (Action::Idle).
     idle: bool,
@@ -447,6 +449,7 @@ impl Schedule {
                     fails: 0,
                     updating: false,
                     forced: false,
+                    again: false,
                     due: now,
                     idle: false,
                 });
@@ -457,8 +460,9 @@ impl Schedule {
 
     fn apply(&mut self, changes: &Changes, now: Instant) {
         self.set_list(&changes.list, now);
-        for t in self.trackers.iter_mut().filter(|t| !t.updating) {
+        for t in &mut self.trackers {
             if changes.reannounce_all {
+                t.again = t.updating;
                 t.due = now;
             }
             t.forced |= changes.reannounce.contains(t.tracker.url());
@@ -503,6 +507,9 @@ impl Schedule {
                 t.fails += 1;
                 t.due = now + retry_delay(t.fails);
             }
+        }
+        if std::mem::take(&mut t.again) {
+            t.due = now;
         }
         let due = t.due;
         if t.fails > 0 {
@@ -1218,6 +1225,22 @@ mod schedule_tests {
         let started = s.start(now);
         assert_eq!(started.iter().map(name).collect::<String>(), "b");
         s.answered(&started[0], &running(), now);
+        assert!(s.start(now).is_empty(), "once");
+
+        // Asked for during an announce: not forgotten, another one follows.
+        s.apply(&changes(true, &[]), now);
+        let started = s.start(now);
+        s.apply(&changes(true, &["b"]), now);
+        s.apply(&changes(false, &["a"]), now);
+        assert_eq!(s.start(now).iter().map(name).collect::<String>(), "b");
+        for a in &started {
+            s.answered(a, &running(), now);
+        }
+        let started = s.start(now);
+        assert_eq!(started.iter().map(name).collect::<String>(), "ac");
+        for a in &started {
+            s.answered(a, &running(), now);
+        }
         assert!(s.start(now).is_empty(), "once");
     }
 
