@@ -227,26 +227,30 @@ pub fn pick(
         }
         return top.map(|(p, _)| p).or(first);
     }
-    let mut best: Option<(ValidPieceIndex, _)> = None;
+    // (piece, key, its tie-break hash). The hash of a piece is only needed when it is as good as
+    // the best one so far.
+    let mut best: Option<(ValidPieceIndex, _, u64)> = None;
     for p in candidates {
-        // The tie-break hash is only needed for pieces that are as good as the best so far.
         let key = (
             std::cmp::Reverse(priority(p)),
             opts.availability.get(p.get_usize()),
         );
-        let better = match &best {
-            None => true,
-            Some((b, best_key)) => match key.cmp(best_key) {
-                std::cmp::Ordering::Less => true,
-                std::cmp::Ordering::Greater => false,
-                std::cmp::Ordering::Equal => shuffle(p) < shuffle(*b),
-            },
+        let hash = match &best {
+            Some((_, best_key, _)) if key > *best_key => continue,
+            Some((_, best_key, best_hash)) if key == *best_key => {
+                let hash = shuffle(p);
+                if hash >= *best_hash {
+                    continue;
+                }
+                hash
+            }
+            _ => shuffle(p),
         };
-        if better && available(p) {
-            best = Some((p, key));
+        if available(p) {
+            best = Some((p, key, hash));
         }
     }
-    best.map(|(p, _)| p)
+    best.map(|(p, _, _)| p)
 }
 
 #[cfg(test)]

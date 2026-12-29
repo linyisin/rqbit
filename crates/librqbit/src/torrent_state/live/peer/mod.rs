@@ -319,20 +319,19 @@ pub(crate) struct LivePeerState {
     pub round_fetched: u64,
     pub round_uploaded: u64,
 
-    /// qbt-rs: blocks the peer asked for that aren't being sent yet. The queues they pass
-    /// through (rate limiter, writer) skip a block that isn't in here anymore.
-    pub queued_uploads: HashSet<ChunkInfo>,
-
     /// qbt-rs: both sides support the Fast extension (BEP 6).
     pub supports_fast: bool,
     pub sent_allowed_fast: bool,
-    /// qbt-rs: Fast extension and super seeding state (boxed: most peers never use it).
+    /// qbt-rs: boxed, to keep PeerState small.
     pub ext: Box<PeerExtensions>,
 }
 
-/// qbt-rs: Fast extension (BEP 6) and super seeding (BEP 16) state of a live peer.
+/// qbt-rs: upload queue, Fast extension (BEP 6) and super seeding (BEP 16) state of a live peer.
 #[derive(Debug, Default)]
 pub(crate) struct PeerExtensions {
+    /// Blocks the peer asked for that aren't being sent yet. The queues they pass
+    /// through (rate limiter, writer) skip a block that isn't in here anymore.
+    pub queued_uploads: HashSet<ChunkInfo>,
     /// Pieces the peer lets us request while it chokes us ("allowed fast" received).
     pub allowed_fast: Vec<u32>,
     /// Pieces we let the peer request while we choke it, with how many chunks of each we
@@ -370,7 +369,6 @@ impl LivePeerState {
             last_optimistic: None,
             round_fetched: 0,
             round_uploaded: 0,
-            queued_uploads: HashSet::new(),
             supports_fast: false,
             sent_allowed_fast: false,
             ext: Box::default(),
@@ -379,7 +377,7 @@ impl LivePeerState {
 
     /// qbt-rs: a queued block won't be sent; with the Fast extension the peer is told so.
     pub fn drop_queued_upload(&mut self, chunk: &ChunkInfo) {
-        if self.queued_uploads.remove(chunk) && self.supports_fast {
+        if self.ext.queued_uploads.remove(chunk) && self.supports_fast {
             let _ = self
                 .tx
                 .send(WriterRequest::Message(Message::RejectRequest(Request {

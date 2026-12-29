@@ -298,7 +298,10 @@ mod tests {
     #[test]
     fn full_table_forgets_disconnected_peers() {
         let peers = make_peer_states();
-        let addr = |i: usize| SocketAddr::from(([10, 0, (i >> 8) as u8, i as u8], 6881));
+        let addr = |i: usize| {
+            let [a, b, c, d] = (0x0a00_0000 + u32::try_from(i).unwrap()).to_be_bytes();
+            SocketAddr::from(([a, b, c, d], 6881))
+        };
         for i in 0..MAX_KNOWN_PEERS {
             assert!(peers.add_if_not_seen(addr(i)).is_some());
         }

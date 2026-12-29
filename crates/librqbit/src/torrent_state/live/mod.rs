@@ -50,7 +50,7 @@
 //     reading a piece back for its hash check stops the torrent instead of losing the piece;
 //     PEX keeps local addresses from remote peers, runs once per connection, and "dropped"
 //     peers aren't connected to; "cancel" is honoured and a peer's queued requests are bounded
-//     (LivePeerState::queued_uploads); peers known under another address are reconnected; a
+//     (PeerExtensions::queued_uploads); peers known under another address are reconnected; a
 //     changed file selection wakes idle peers at once.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
@@ -552,7 +552,7 @@ impl TorrentStateLive {
             let send = self
                 .peers
                 .with_live_mut(addr, "upload_scheduler", |l| {
-                    if !l.queued_uploads.contains(&ci) {
+                    if !l.ext.queued_uploads.contains(&ci) {
                         return false;
                     }
                     let allowed = l.am_unchoked
@@ -1999,7 +1999,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         self.state
             .peers
             .with_live_mut(self.addr, "start_upload", |l| {
-                l.queued_uploads.remove(chunk)
+                l.ext.queued_uploads.remove(chunk)
             })
             .unwrap_or(false)
     }
@@ -2459,8 +2459,8 @@ impl PeerHandler {
             .state
             .peers
             .with_live_mut(self.addr, "queue upload", |l| {
-                (l.queued_uploads.len() < MAX_QUEUED_UPLOADS)
-                    .then(|| l.queued_uploads.insert(chunk_info))
+                (l.ext.queued_uploads.len() < MAX_QUEUED_UPLOADS)
+                    .then(|| l.ext.queued_uploads.insert(chunk_info))
             })
             .flatten();
         match queued {

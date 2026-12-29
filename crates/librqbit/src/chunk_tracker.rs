@@ -245,9 +245,21 @@ impl ChunkTracker {
 
     /// qbt-rs: every queued piece (needed, not in flight, not have), in index order.
     pub(crate) fn iter_queued_piece_ids(&self) -> impl Iterator<Item = ValidPieceIndex> + '_ {
-        self.queue_pieces
-            .iter_ones()
-            .filter_map(|id| u32::try_from(id).ok())
+        // By the byte: this runs for every piece picked, and BitSlice::iter_ones() is several
+        // times slower.
+        let total = self.lengths.total_pieces();
+        (0u32..)
+            .step_by(8)
+            .zip(self.queue_pieces.as_raw_slice())
+            .flat_map(|(first, byte)| {
+                let mut left = *byte;
+                std::iter::from_fn(move || {
+                    let bit = left.leading_zeros();
+                    left &= !(0x80u8.checked_shr(bit)?);
+                    Some(first + bit)
+                })
+            })
+            .take_while(move |id| *id < total)
             .filter_map(|id| self.lengths.validate_piece_index(id))
     }
 
@@ -447,6 +459,25 @@ mod tests {
     };
 
     use super::{ChunkTracker, compute_chunk_have_status};
+
+    // qbt-rs: every queued piece, in order, and nothing from the spare bits of the last byte.
+    #[test]
+    fn test_iter_queued_piece_ids() {
+        let l = Lengths::new(u64::from(CHUNK_SIZE) * 21, CHUNK_SIZE).unwrap();
+        let bf = |b: u8| BF::from_boxed_slice(vec![b; l.piece_bitfield_bytes()].into_boxed_slice());
+        let ids = |ct: &ChunkTracker| -> Vec<u32> {
+            ct.iter_queued_piece_ids().map(|p| p.get()).collect()
+        };
+        let mut have = bf(0);
+        for i in [0, 7, 8, 19] {
+            have.set(i, true);
+        }
+        let ct = ChunkTracker::new(have.into_dyn(), bf(0xff), l, &Vec::new()).unwrap();
+        let expected: Vec<u32> = (0..21).filter(|i| ![0, 7, 8, 19].contains(i)).collect();
+        assert_eq!(ids(&ct), expected);
+        let ct = ChunkTracker::new(bf(0).into_dyn(), bf(0), l, &Vec::new()).unwrap();
+        assert_eq!(ids(&ct), Vec::<u32>::new());
+    }
 
     #[test]
     fn test_compute_chunk_status() {
