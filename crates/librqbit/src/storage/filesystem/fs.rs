@@ -269,6 +269,17 @@ impl TorrentStorage for FilesystemStorage {
         Ok(())
     }
 
+    fn will_read(&self, file_id: usize, offset: u64, len: u64) {
+        if let Route::Part(..) = self.route(file_id) {
+            return;
+        }
+        if let Ok(of) = self.opened(file_id)
+            && let Ok(file) = of.lock_read()
+        {
+            file.will_read(offset, len);
+        }
+    }
+
     fn set_file_wanted(&self, file_id: usize, wanted: bool) -> anyhow::Result<()> {
         let Some(parts) = self.parts.as_deref() else {
             return Ok(());

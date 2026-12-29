@@ -4,17 +4,20 @@
 // still checked (the file isn't broken; see storage/filesystem/part_file.rs).
 // 2026-12-29: pieces and chunks are mapped to files with files_in_range() instead of walking
 // the whole file list for every 16 KiB.
+// 2026-12-29: hash_received(), hash_written() and write() for piece_writer.rs; write_chunk() is
+// gone.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::Context;
-use buffers::{ByteBuf, ByteBufOwned};
+use buffers::ByteBufOwned;
 use librqbit_core::{
     lengths::{ChunkInfo, ValidPieceIndex},
     merkle::PieceHasherV2,
     torrent_metainfo::ValidatedTorrentMetaV1Info,
 };
-use peer_binary_protocol::{DoubleBufHelper, Piece};
+use peer_binary_protocol::DoubleBufHelper;
 use sha1w::{ISha1, Sha1};
 use tracing::{debug, trace, warn};
 
@@ -97,7 +100,7 @@ impl<'a> FileOps<'a> {
         }
     }
 
-    fn piece_hasher(&self) -> PieceHasher {
+    pub(crate) fn piece_hasher(&self) -> PieceHasher {
         if self.torrent.is_v2_only() {
             PieceHasher::V2(PieceHasherV2::new())
         } else {
@@ -232,22 +235,39 @@ impl<'a> FileOps<'a> {
     }
 
     pub fn check_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<bool> {
+        let mut hasher = self.piece_hasher();
+        self.hash_written(&mut hasher, piece_index, 0)?;
+        self.piece_hash_matches(piece_index, hasher)
+    }
+
+    pub(crate) fn piece_length(&self, piece_index: ValidPieceIndex) -> u32 {
+        self.torrent.lengths().piece_length(piece_index)
+    }
+
+    /// Feeds a piece from byte `from` to its end to the hasher, read from the files.
+    pub(crate) fn hash_written(
+        &self,
+        hasher: &mut PieceHasher,
+        piece_index: ValidPieceIndex,
+        from: u32,
+    ) -> anyhow::Result<()> {
         if cfg!(feature = "_disable_disk_write_net_benchmark") {
-            return Ok(true);
+            return Ok(());
         }
+        let len = self.piece_length(piece_index).saturating_sub(from);
+        if len == 0 {
+            return Ok(());
+        }
+        let offset = self.torrent.lengths().piece_offset(piece_index) + u64::from(from);
+        let mut buf = vec![0u8; std::cmp::min(65536, len as usize)];
 
-        let mut h = self.piece_hasher();
-        let piece_length = self.torrent.lengths().piece_length(piece_index);
-        let piece_offset = self.torrent.lengths().piece_offset(piece_index);
-        let mut buf = vec![0u8; std::cmp::min(65536, piece_length as usize)];
-
-        for part in files_in_range(self.file_infos, piece_offset, piece_length.into()) {
+        for part in files_in_range(self.file_infos, offset, len.into()) {
             update_hash_from_file(
                 part.file_idx,
                 part.file,
                 part.offset,
                 self.files,
-                &mut h,
+                hasher,
                 &mut buf,
                 part.len.try_into()?,
             )
@@ -258,16 +278,61 @@ impl<'a> FileOps<'a> {
                 )
             })?;
         }
+        Ok(())
+    }
 
-        match self.compare_piece_hash(piece_index.get(), h) {
+    /// Feeds received data to the hasher. What was sent for padding is ignored: it isn't
+    /// written either, and counts as zeros.
+    pub(crate) fn hash_received(
+        &self,
+        hasher: &mut PieceHasher,
+        piece_index: ValidPieceIndex,
+        offset: u32,
+        data: [&[u8]; 2],
+    ) {
+        const ZEROS: [u8; 4096] = [0; 4096];
+        let offset = self.torrent.lengths().piece_offset(piece_index) + u64::from(offset);
+        let len = data[0].len() + data[1].len();
+        let mut data = DoubleBufHelper::new(data[0], data[1]);
+        for part in files_in_range(self.file_infos, offset, len as u64) {
+            // It is at most the length of the data.
+            #[allow(clippy::cast_possible_truncation)]
+            let mut len = part.len as usize;
+            if !part.file.attrs.padding {
+                for slice in data.as_ioslices(len) {
+                    hasher.update(&slice);
+                }
+                data.advance(len);
+                continue;
+            }
+            data.advance(len);
+            if matches!(hasher, PieceHasher::V1(_)) {
+                while len > 0 {
+                    let now = len.min(ZEROS.len());
+                    hasher.update(&ZEROS[..now]);
+                    len -= now;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn piece_hash_matches(
+        &self,
+        piece_index: ValidPieceIndex,
+        hasher: PieceHasher,
+    ) -> anyhow::Result<bool> {
+        if cfg!(feature = "_disable_disk_write_net_benchmark") {
+            return Ok(true);
+        }
+        match self.compare_piece_hash(piece_index.get(), hasher) {
             Some(true) => {
                 trace!("piece={} hash matches", piece_index);
                 Ok(true)
             }
             Some(false) => {
                 warn!(
-                    piece_length,
-                    absolute_offset = piece_offset,
+                    piece_length = self.piece_length(piece_index),
+                    absolute_offset = self.torrent.lengths().piece_offset(piece_index),
                     "the piece={} hash does not match",
                     piece_index
                 );
@@ -277,6 +342,15 @@ impl<'a> FileOps<'a> {
                 // this is probably a bug?
                 warn!("compare_hash() did not find the piece");
                 anyhow::bail!("compare_hash() did not find the piece");
+            }
+        }
+    }
+
+    /// Tells the storage that `len` bytes of the torrent from `offset` are about to be read.
+    pub(crate) fn will_read(&self, offset: u64, len: u64) {
+        for part in files_in_range(self.file_infos, offset, len) {
+            if !part.file.attrs.padding {
+                self.files.will_read(part.file_idx, part.offset, part.len);
             }
         }
     }
@@ -314,17 +388,21 @@ impl<'a> FileOps<'a> {
         Ok(())
     }
 
-    pub fn write_chunk(
+    /// Writes a part of a piece that starts `offset` bytes into it.
+    pub(crate) fn write(
         &self,
-        who_sent: PeerHandle,
-        data: &Piece<ByteBuf<'a>>,
-        chunk_info: &ChunkInfo,
+        piece_index: ValidPieceIndex,
+        offset: u32,
+        data: [&[u8]; 2],
     ) -> anyhow::Result<()> {
-        let offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
-        let mut data = DoubleBufHelper::new(data.data().0, data.data().1);
+        if cfg!(feature = "_disable_disk_write_net_benchmark") {
+            return Ok(());
+        }
+        let offset = self.torrent.lengths().piece_offset(piece_index) + u64::from(offset);
+        let mut data = DoubleBufHelper::new(data[0], data[1]);
 
         for part in files_in_range(self.file_infos, offset, data.len() as u64) {
-            trace!(?chunk_info, handle=%who_sent, ?part, "writing chunk");
+            trace!(?piece_index, ?part, "writing");
             let to_write = part.len.try_into()?;
             if !part.file.attrs.padding {
                 let written = self

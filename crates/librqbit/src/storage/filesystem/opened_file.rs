@@ -4,6 +4,7 @@
 // 2026-12-29: a file can be pending (new_pending(), ensure_created()): it isn't created until
 // something is written to it, so files the user didn't select are never created. A write that
 // was cut short (disk full) is completed or reported, instead of failing the piece's hash check.
+// 2026-12-29: OurFileExt::will_read().
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -22,9 +23,41 @@ pub trait OurFileExt {
     fn pwrite_all_vectored(&self, offset: u64, bufs: [IoSlice<'_>; 2]) -> anyhow::Result<usize>;
     fn pread_exact(&self, offset: u64, buf: &mut [u8]) -> anyhow::Result<()>;
     fn pwrite_all(&self, offset: u64, buf: &[u8]) -> anyhow::Result<()>;
+    /// qbt-rs: asks the system to load a part of the file into its cache, without waiting.
+    fn will_read(&self, offset: u64, len: u64);
 }
 
 impl OurFileExt for File {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn will_read(&self, offset: u64, len: u64) {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        if let (Ok(offset), Ok(len)) = (offset.try_into(), len.try_into()) {
+            // SAFETY: only takes numbers, and the file is open.
+            unsafe {
+                libc::posix_fadvise(self.as_raw_fd(), offset, len, libc::POSIX_FADV_WILLNEED)
+            };
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn will_read(&self, offset: u64, len: u64) {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        if let (Ok(ra_offset), Ok(ra_count)) = (offset.try_into(), len.try_into()) {
+            let advice = libc::radvisory {
+                ra_offset,
+                ra_count,
+            };
+            // SAFETY: the file is open, and the struct lives until the call returns.
+            unsafe { libc::fcntl(self.as_raw_fd(), libc::F_RDADVISE, &advice) };
+        }
+    }
+
+    // Windows has no such call for ordinary reads; its cache manager reads ahead by itself.
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    fn will_read(&self, _offset: u64, _len: u64) {}
+
     #[cfg(unix)]
     fn pwrite_all_vectored(&self, offset: u64, bufs: [IoSlice<'_>; 2]) -> anyhow::Result<usize> {
         // off_t is 32 bits on 32-bit Android (and on 32-bit Linux built without

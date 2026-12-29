@@ -4,6 +4,7 @@
 //     downloaded, and preallocation of disk space.
 //   - 2026-12-29: TorrentStorage::set_file_wanted(): files the user didn't select aren't
 //     created; their share of pieces that other files need goes to a part file instead.
+//   - 2026-12-29: TorrentStorage::will_read().
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 //! Storage engine for torrent data.
@@ -276,9 +277,6 @@ pub trait TorrentStorage: Send + Sync {
         Ok(())
     }
 
-    /// qbt-rs: like ensure_file_length(), but also reserve the disk space for the whole file
-    /// (qBittorrent's "Pre-allocate disk space for all files", libtorrent's
-    /// storage_mode_allocate). Storages that can't reserve space just set the length.
     /// qbt-rs: whether the user wants the file. A file nobody wants isn't created on disk:
     /// what pieces shared with wanted files hold of it is kept elsewhere (the filesystem
     /// storage keeps it in a part file, like libtorrent), and moves into the file when it is
@@ -288,9 +286,16 @@ pub trait TorrentStorage: Send + Sync {
         Ok(())
     }
 
+    /// qbt-rs: like ensure_file_length(), but also reserve the disk space for the whole file
+    /// (qBittorrent's "Pre-allocate disk space for all files", libtorrent's
+    /// storage_mode_allocate). Storages that can't reserve space just set the length.
     fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
         self.ensure_file_length(file_id, length)
     }
+
+    /// qbt-rs: this part of the file is about to be read in small blocks, so loading all of it
+    /// at once saves disk accesses. Only a hint.
+    fn will_read(&self, _file_id: usize, _offset: u64, _len: u64) {}
 }
 
 impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
@@ -345,6 +350,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn set_file_wanted(&self, file_id: usize, wanted: bool) -> anyhow::Result<()> {
         (**self).set_file_wanted(file_id, wanted)
+    }
+
+    fn will_read(&self, file_id: usize, offset: u64, len: u64) {
+        (**self).will_read(file_id, offset, len)
     }
 
     fn preallocate(&self, file_id: usize, length: u64) -> anyhow::Result<()> {

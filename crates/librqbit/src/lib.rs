@@ -86,6 +86,7 @@ mod peer_info_reader;
 pub mod peer_source;
 mod piece_picker;
 mod piece_tracker;
+mod piece_writer;
 mod read_buf;
 mod session;
 mod session_persistence;

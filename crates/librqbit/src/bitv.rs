@@ -1,6 +1,7 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-28: DiskBackedBitV counts the
 // flushes it has queued and not yet written (PendingFlushes), so Session::stop can wait for them
 // instead of hoping one second is enough (upstream #735).
+// 2026-12-29: the bitfield isn't forced to the disk any more, see DiskBackedBitV.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -64,6 +65,10 @@ impl PendingFlushes {
     }
 }
 
+/// qbt-rs: written, but never fsynced. That was done after every 16 MiB of data, a forced disk
+/// flush each time, and it was the wrong way round: the data itself isn't fsynced, so after a
+/// power cut the bitfield could claim pieces the disk never got. Now the system writes both when
+/// it sees fit. A crash of the process loses nothing either way.
 pub struct DiskBackedBitV {
     bv: BitBox<u8, Msb0>,
     flush_tx: tokio::sync::mpsc::UnboundedSender<DiskFlushRequest>,
@@ -146,13 +151,6 @@ impl DiskBackedBitV {
                         }
                         flusher_pending.done(taken);
                         break;
-                    }
-
-                    if let Err(e) = spawner
-                        .block_in_place_with_semaphore(|| file.sync_all())
-                        .await
-                    {
-                        tracing::error!(?filename, "error fsyncing bitv: {e:#}");
                     }
                     flusher_pending.done(taken);
                 }

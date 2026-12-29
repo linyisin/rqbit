@@ -53,6 +53,8 @@
 //     (PeerExtensions::queued_uploads); peers known under another address are reconnected; a
 //     changed file selection wakes idle peers at once.
 //   - 2026-12-29: the speed estimators get one snapshot a second, not ten.
+//   - 2026-12-29: less disk work: received data goes through a PieceWriter; what a peer is
+//     downloading from us is loaded in larger parts (UPLOAD_READ_AHEAD).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -152,6 +154,7 @@ use crate::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
+    piece_writer::PieceWriter,
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -621,6 +624,7 @@ impl TorrentStateLive {
             incoming: true,
             on_bitfield_notify: Default::default(),
             pex_started: AtomicBool::new(false),
+            read_ahead: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
             state: self.clone(),
             tx,
@@ -688,6 +692,7 @@ impl TorrentStateLive {
             incoming: false,
             on_bitfield_notify: Default::default(),
             pex_started: AtomicBool::new(false),
+            read_ahead: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
             state: state.clone(),
             tx,
@@ -1607,6 +1612,18 @@ const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 /// max_allowed_in_request_queue).
 const MAX_QUEUED_UPLOADS: usize = 2000;
 
+/// qbt-rs: how much is loaded from the disk when a peer starts requesting a part of a piece.
+const UPLOAD_READ_AHEAD: u64 = 1024 * 1024;
+
+/// qbt-rs: ... in steps of this size. The first block can be sent when its step is there. Larger
+/// steps make it wait longer, smaller ones need more disk accesses (disks take 512 KiB or more
+/// at once).
+const UPLOAD_READ_STEP: u64 = 512 * 1024;
+
+/// qbt-rs: with this many blocks waiting to be sent to a peer (8 MiB), what it requests next
+/// isn't loaded yet: at a low upload rate it could be dropped from memory again before it's sent.
+const MAX_LOADED_UPLOADS: usize = 512;
+
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
@@ -1638,7 +1655,7 @@ fn write_to_disk(
     // So that by the time we are done writing AND if it was the last piece,
     // we can actually checksum etc.
     // Otherwise it might get into some weird state.
-    let ppl_guard = {
+    let (ppl_guard, writer) = {
         let g = state.lock_read("check_steal");
 
         let ppl = state
@@ -1646,8 +1663,8 @@ fn write_to_disk(
             .get(piece.index as usize)
             .map(|l| l.read());
 
-        match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
-            Some(inflight) if inflight.peer == addr => {}
+        let writer = match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
+            Some(inflight) if inflight.peer == addr => inflight.writer.clone(),
             Some(inflight) => {
                 debug!(
                     "in-flight piece {} was stolen by {}, ignoring",
@@ -1675,7 +1692,7 @@ fn write_to_disk(
             }
         };
 
-        ppl
+        (ppl, writer)
     };
 
     // While we hold per piece lock, noone can steal it.
@@ -1683,11 +1700,16 @@ fn write_to_disk(
     // the write is finished.
     //
 
-    if !cfg!(feature = "_disable_disk_write_net_benchmark") {
-        match state.file_ops().write_chunk(addr, piece, chunk_info) {
-            Ok(()) => {}
-            Err(e) => return state.on_fatal_error(e.context("error writing chunk to disk")),
-        };
+    // qbt-rs: hashes the chunk, and collects chunks into larger writes. Nobody else has the
+    // writer now, see above.
+    let mut writer = writer.lock();
+    let (first, second) = piece.data();
+    let (ops, data) = (state.file_ops(), [first, second]);
+    let spawner = &state.shared.spawner;
+    if !writer.add_in_memory(&ops, chunk_info, data)
+        && let Err(e) = spawner.block_in_place(|| writer.add(&ops, chunk_info, data))
+    {
+        return state.on_fatal_error(e.context("error writing chunk to disk"));
     }
 
     let full_piece_download_time = {
@@ -1725,12 +1747,13 @@ fn write_to_disk(
         None => return Ok(()),
     };
 
-    let hash_ok = match state.file_ops().check_piece(chunk_info.piece_index) {
+    let hash_ok = match spawner.block_in_place(|| writer.finish(&ops, chunk_info.piece_index)) {
         Ok(ok) => ok,
         Err(e) => {
-            // qbt-rs: the data can't be read back. Requeue the piece (it is in nobody's hands
-            // now, and was never downloaded again), and stop like for a failed write. When the
-            // torrent was paused meanwhile there is no tracker: pausing requeued the piece.
+            // qbt-rs: the data can't be written or read back. Requeue the piece (it is in
+            // nobody's hands now, and was never downloaded again), and stop like for a failed
+            // write. When the torrent was paused meanwhile there is no tracker: pausing requeued
+            // the piece.
             state
                 .lock_write("mark_piece_unreadable")
                 .get_pieces_mut()?
@@ -1818,6 +1841,9 @@ struct PeerHandler {
     // This is used to unpause chunk requester once the bitfield
     // is received.
     on_bitfield_notify: Notify,
+
+    /// qbt-rs: the part of the torrent the disk was last told to load for this peer.
+    read_ahead: Mutex<std::ops::Range<u64>>,
 
     /// qbt-rs: the task that sends PEX runs (peers may send the extended handshake again).
     pex_started: AtomicBool,
@@ -2463,21 +2489,52 @@ impl PeerHandler {
             .state
             .peers
             .with_live_mut(self.addr, "queue upload", |l| {
-                (l.ext.queued_uploads.len() < MAX_QUEUED_UPLOADS)
-                    .then(|| l.ext.queued_uploads.insert(chunk_info))
+                let uploads = &mut l.ext.queued_uploads;
+                (uploads.len() < MAX_QUEUED_UPLOADS)
+                    .then(|| (uploads.insert(chunk_info), uploads.len()))
             })
             .flatten();
         match queued {
-            Some(true) => {
+            Some((true, queued)) => {
+                if queued <= MAX_LOADED_UPLOADS {
+                    self.load_for_upload(&chunk_info);
+                }
                 self.state
                     .ratelimit_upload_tx
                     .send((self.addr, self.tx.clone(), chunk_info))?
             }
-            Some(false) => trace!(?request, "request is already queued"),
+            Some((false, _)) => trace!(?request, "request is already queued"),
             None if fast => return reject(),
             None => debug!(?request, "too many queued requests, ignoring"),
         }
         Ok(())
+    }
+
+    /// qbt-rs: tells the disk to load the part of the piece that starts with this block, unless
+    /// it was told so last. Peers download whole pieces, but which one is next isn't known, so
+    /// it ends with the piece.
+    fn load_for_upload(&self, chunk: &ChunkInfo) {
+        let lengths = &self.state.lengths;
+        let start = lengths.chunk_absolute_offset(chunk);
+        let piece_end = lengths.piece_offset(chunk.piece_index)
+            + u64::from(lengths.piece_length(chunk.piece_index));
+        let end = piece_end.min(start + UPLOAD_READ_AHEAD);
+        {
+            let mut last = self.read_ahead.lock();
+            if last.contains(&start) {
+                return;
+            }
+            *last = start..end;
+        }
+        self.state.shared.spawner.block_in_place(|| {
+            let ops = self.state.file_ops();
+            let mut at = start;
+            while at < end {
+                let len = UPLOAD_READ_STEP.min(end - at);
+                ops.will_read(at, len);
+                at += len;
+            }
+        });
     }
 
     /// qbt-rs: the peer doesn't want a block anymore (libtorrent's incoming_cancel). One that is
@@ -2936,14 +2993,20 @@ impl PeerHandler {
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
 
-        self.state
-            .shared
-            .spawner
-            .block_in_place_with_semaphore(|| {
-                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
-            })
-            .await
-            .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
+        let write = || write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info);
+        // qbt-rs: most chunks only go to memory. Moving the other tasks of this thread to another
+        // one for each of them costs more than the work itself.
+        let piece_length = self.state.lengths.piece_length(chunk_info.piece_index);
+        if PieceWriter::will_write_after(piece_length, &chunk_info) {
+            self.state
+                .shared
+                .spawner
+                .block_in_place_with_semaphore(write)
+                .await
+        } else {
+            write()
+        }
+        .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
 
         Ok(())
     }

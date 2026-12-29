@@ -7,6 +7,7 @@
 //   - 2026-12-28: pieces whose hash is being checked are kept in `hashing`, and into_chunks()
 //     requeues them too, so pausing during a hash check doesn't lose the piece (upstream #773).
 //   - 2026-12-29: a piece whose hash is being checked is not handed out again.
+//   - 2026-12-29: every in-flight piece has a PieceWriter.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 //! Coordinates piece download state by wrapping ChunkTracker with inflight piece tracking.
@@ -22,14 +23,17 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
+use parking_lot::Mutex;
 
 use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker},
     file_info::FileInfo,
+    piece_writer::PieceWriter,
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
 
@@ -38,6 +42,8 @@ use crate::{
 pub struct InflightPiece {
     pub peer: PeerHandle,
     pub started: Instant,
+    /// qbt-rs: what was received of the piece. Goes away with the piece.
+    pub writer: Arc<Mutex<PieceWriter>>,
 }
 
 /// Result of attempting to acquire a piece.
@@ -207,6 +213,7 @@ impl PieceTracker {
             InflightPiece {
                 peer,
                 started: Instant::now(),
+                writer: Default::default(),
             },
         );
         AcquireResult::Reserved(piece)
