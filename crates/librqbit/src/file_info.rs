@@ -1,9 +1,10 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17:
 //   - file_download_order(): configurable per-file download priorities.
 //   - 2026-12-29: files_in_range(), used wherever a part of the torrent is mapped to its files.
+//   - 2026-12-29: resolve_name_collisions().
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use librqbit_core::torrent_metainfo::FileDetailsAttrs;
 
@@ -51,6 +52,41 @@ pub(crate) fn files_in_range(
             }
         })
         .filter(|part| part.len > 0)
+}
+
+/// qbt-rs: give every file a name of its own, for systems where "A" and "a" are the same file
+/// (Windows, macOS). The later one becomes "name.1.ext", as in libtorrent
+/// (resolve_duplicate_filenames). Without this both would be written to one file on disk.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) fn resolve_name_collisions(file_infos: &mut [FileInfo]) {
+    let key = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
+    // Folders first: a file can't have the name of a folder either.
+    let mut taken: HashSet<String> = file_infos
+        .iter()
+        .filter(|f| !f.attrs.padding)
+        .flat_map(|f| f.relative_filename.ancestors().skip(1))
+        .map(key)
+        .collect();
+    for file in file_infos.iter_mut().filter(|f| !f.attrs.padding) {
+        if taken.insert(key(&file.relative_filename)) {
+            continue;
+        }
+        let stem = file.relative_filename.file_stem().unwrap_or_default();
+        let extension = file.relative_filename.extension();
+        let renamed = (1u32..).find_map(|n| {
+            let mut name = stem.to_owned();
+            name.push(format!(".{n}"));
+            if let Some(extension) = extension {
+                name.push(".");
+                name.push(extension);
+            }
+            let path = file.relative_filename.with_file_name(name);
+            taken.insert(key(&path)).then_some(path)
+        });
+        if let Some(path) = renamed {
+            file.relative_filename = path;
+        }
+    }
 }
 
 /// qbt-rs: the order in which files are downloaded.
@@ -127,6 +163,36 @@ mod tests {
                 len: 1,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_resolve_name_collisions() {
+        let mut files = infos(&[
+            "d/Read.txt",
+            "d/read.TXT",
+            "d/read.1.txt",
+            "D",
+            "e/read.txt",
+            "Ä",
+            "ä",
+        ]);
+        super::resolve_name_collisions(&mut files);
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| f.relative_filename.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "d/Read.txt",
+                "d/read.1.TXT",
+                "d/read.1.1.txt",
+                "D.1",
+                "e/read.txt",
+                "Ä",
+                "ä.1"
+            ]
+        );
     }
 
     #[test]

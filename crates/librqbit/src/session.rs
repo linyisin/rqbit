@@ -119,7 +119,7 @@ use librqbit_core::{
     magnet::Magnet,
     peer_id::generate_azereus_style,
     spawn_utils::spawn_with_cancel,
-    torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info},
+    torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info, os_file_name},
 };
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
 use librqbit_utp::BindDevice;
@@ -2804,12 +2804,12 @@ pub(crate) fn default_subfolder_for_torrent(
     if let Some(name) = info.name()
         && !name.is_empty()
     {
-        let pb = PathBuf::from(name.as_ref());
+        let pb = PathBuf::from(&*os_file_name(name));
         check_valid(&pb)?;
         return Ok(Some(pb));
     };
     if let Some(name) = magnet_name {
-        let pb = PathBuf::from(name);
+        let pb = PathBuf::from(&*os_file_name(name.into()));
         check_valid(&pb)?;
         return Ok(Some(pb));
     }

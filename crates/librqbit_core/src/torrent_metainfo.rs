@@ -1,6 +1,7 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-21: BitTorrent v2-only
 // torrents (BEP 52): "meta version" / "file tree" fields, SHA-256 info hash, implicit padding
 // between v2 files, piece layer loading (attach_piece_layers) and v2 validation rules.
+// 2026-12-29: names from the torrent are made valid for Windows (os_file_name()).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use bencode::WithRawBytes;
@@ -225,9 +226,22 @@ where
     pub fn to_pathbuf(&self) -> PathBuf {
         let mut buf = PathBuf::new();
         for bit in self.iter_components() {
-            buf.push(&*bit)
+            buf.push(&*os_file_name(bit))
         }
         buf
+    }
+
+    /// qbt-rs: the name as the torrent has it, to tell whether two files have the same one.
+    fn unique_key(&self) -> String {
+        let mut key = String::new();
+        for bit in self
+            .iter_components()
+            .filter(|bit| !matches!(&**bit, "" | "."))
+        {
+            key.push('/');
+            key.push_str(&bit);
+        }
+        key
     }
 
     /// Iterate path components as strings. Will decode using the detected encoding, replacing
@@ -250,6 +264,57 @@ where
         };
         Either::Right(it)
     }
+}
+
+/// qbt-rs: a file or folder name from a torrent, as it can be used on this system. Only Windows
+/// changes anything.
+pub fn os_file_name(name: Cow<'_, str>) -> Cow<'_, str> {
+    if cfg!(windows) {
+        windows_file_name(name)
+    } else {
+        name
+    }
+}
+
+/// The rules of libtorrent's sanitize_append_path_element() on Windows: characters Windows
+/// doesn't allow become "_", and dots and spaces at the end are removed. Besides failing,
+/// a name like "D:x" would otherwise be written to another drive, and "a:b" to a hidden
+/// stream of the file "a". Names of devices ("con", "nul.txt") get a "_" in front.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_file_name(name: Cow<'_, str>) -> Cow<'_, str> {
+    fn is_invalid(c: char) -> bool {
+        c.is_control() || matches!(c, '?' | '<' | '>' | '"' | '|' | '*' | ':' | '/' | '\\')
+    }
+    fn is_device(name: &str) -> bool {
+        let stem = name.split('.').next().unwrap_or("").trim_end();
+        let numbered = |prefix: &str| {
+            stem.get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+                && matches!(
+                    stem.get(3..),
+                    Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                )
+        };
+        ["con", "prn", "aux", "nul", "clock$"]
+            .iter()
+            .any(|d| stem.eq_ignore_ascii_case(d))
+            || numbered("com")
+            || numbered("lpt")
+    }
+
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return Cow::Borrowed("_");
+    }
+    if trimmed.len() == name.len() && !name.contains(is_invalid) && !is_device(&name) {
+        return name;
+    }
+    let mut out = String::with_capacity(name.len() + 1);
+    if is_device(trimmed) {
+        out.push('_');
+    }
+    out.extend(trimmed.chars().map(|c| if is_invalid(c) { '_' } else { c }));
+    Cow::Owned(out)
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone, Copy)]
@@ -514,18 +579,19 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         // v1+v2 torrents with repeated pad lengths validate; duplicate
         // non-padding filenames still error (they would genuinely share one
         // on-disk file).
-        let mut unique_filenames = HashSet::<PathBuf>::new();
+        let mut unique_filenames = HashSet::<String>::new();
         let mut unique_checkable = 0usize;
         for fd in validated.iter_file_details() {
             if fd.attrs().padding {
                 continue;
             }
             unique_checkable += 1;
-            let pb = fd.filename.to_pathbuf();
-            if pb.as_os_str().is_empty() {
+            if fd.filename.to_pathbuf().as_os_str().is_empty() {
                 return Err(Error::BadTorrentFileNoName);
             }
-            unique_filenames.insert(pb);
+            // qbt-rs: the names in the torrent; names that only become the same on this system
+            // are told apart by librqbit (resolve_name_collisions()).
+            unique_filenames.insert(fd.filename.unique_key());
         }
         if unique_filenames.len() != unique_checkable {
             return Err(Error::BadTorrentDuplicateFilenames);
@@ -798,6 +864,26 @@ mod tests {
 
     const TORRENT_BYTES: &[u8] =
         include_bytes!("../../librqbit/resources/ubuntu-21.04-desktop-amd64.iso.torrent");
+
+    #[test]
+    fn test_windows_file_name() {
+        let f = |name: &'static str| windows_file_name(name.into()).into_owned();
+        assert_eq!(f("電影 2026.mkv"), "電影 2026.mkv");
+        assert_eq!(f("D:x"), "D_x", "not another drive");
+        assert_eq!(f("a:b?<c>\"|*\u{7}.txt"), "a_b__c_____.txt");
+        assert_eq!(f("name. . "), "name");
+        assert_eq!(f("..."), "_");
+        assert_eq!(f(""), "_");
+        assert_eq!(f("CON"), "_CON");
+        assert_eq!(f("nul.txt"), "_nul.txt");
+        assert_eq!(f("Lpt1.a.b"), "_Lpt1.a.b");
+        assert_eq!(f("console"), "console");
+        assert_eq!(f("com10"), "com10");
+        assert_eq!(f("中文字"), "中文字");
+        if !cfg!(windows) {
+            assert_eq!(os_file_name("a:b".into()), "a:b");
+        }
+    }
 
     #[test]
     fn test_deserialize_torrent_borrowed() {

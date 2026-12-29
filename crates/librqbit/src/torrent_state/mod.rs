@@ -26,6 +26,7 @@
 //     (TorrentStorage::set_file_wanted()).
 //   - 2026-12-29: starting or pausing a torrent while it is checked always takes effect
 //     (on_check_done; start_torrent moved out of ManagedTorrent::start).
+//   - 2026-12-29: files whose names differ only in case don't share a file on Windows and macOS.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 pub mod initializing;
@@ -203,7 +204,8 @@ impl TorrentMetadata {
             librqbit_core::Id32::new(h.finish())
         });
 
-        let file_infos = info
+        #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+        let mut file_infos = info
             .iter_file_details_ext()
             .map(|fd| {
                 Ok::<_, anyhow::Error>(FileInfo {
@@ -215,6 +217,8 @@ impl TorrentMetadata {
                 })
             })
             .collect::<anyhow::Result<Vec<FileInfo>>>()?;
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::file_info::resolve_name_collisions(&mut file_infos);
 
         Ok(Self {
             info,
