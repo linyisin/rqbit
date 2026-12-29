@@ -87,6 +87,9 @@ async fn b_learns_a(
                 overwrite: true,
                 disable_trackers: true,
                 initial_peers: Some(vec![a_addr]),
+                // From the start: otherwise A may have the whole file before the limit is set,
+                // and two seeds don't stay connected.
+                ratelimits: slow,
                 ..Default::default()
             }),
         )
@@ -99,7 +102,6 @@ async fn b_learns_a(
     )
     .await
     .context("seeder check")??;
-    seeder_handle.set_ratelimits(slow);
     let seeder_addr = seeder.listen_addr().context("seeder listens")?;
 
     let b_dir = tempfile::TempDir::with_prefix("rqbit_pex_b").unwrap();
