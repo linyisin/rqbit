@@ -28,6 +28,7 @@ use crate::{
 const PIECE: u32 = 16 * 1024;
 // Whole pieces, so that no piece is shared between two files and a file that isn't
 // downloaded gets no data at all.
+#[cfg(target_os = "linux")]
 const FILE_LEN: u64 = 2 * PIECE as u64;
 
 /// Every file under `dir`, relative to it, sorted.
