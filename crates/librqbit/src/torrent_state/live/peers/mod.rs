@@ -31,6 +31,12 @@ pub(crate) const MAX_KNOWN_PEERS: usize = 3000;
 
 pub mod stats;
 
+/// qbt-rs: the default is 4 shards per CPU thread, 8 KiB of empty tables for every running
+/// torrent on a 16-thread machine. A torrent's peers don't need that many.
+pub(crate) fn new_peer_table() -> DashMap<PeerHandle, Peer> {
+    DashMap::with_shard_amount(8)
+}
+
 pub(crate) struct PeerStates {
     pub session_stats: Arc<AggregatePeerStatsAtomic>,
 
@@ -275,7 +281,7 @@ mod tests {
             session_stats: Default::default(),
             live_outgoing_peers: Default::default(),
             stats: Default::default(),
-            states: Default::default(),
+            states: new_peer_table(),
             availability: Default::default(),
         }
     }

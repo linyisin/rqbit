@@ -513,11 +513,12 @@ impl TrackerComms {
             self.statuses
                 .update(url, |s| s.state = TrackerStatusState::Updating);
             let event = events.next(&self.stats.get());
+            // Boxed: a tracker waits for its next announce nearly all the time, and shouldn't hold
+            // the memory of a whole HTTP request meanwhile.
             let result = match &tracker {
-                SupportedTracker::Http(url) => self.announce_http(url, event).await,
+                SupportedTracker::Http(url) => Box::pin(self.announce_http(url, event)).await,
                 SupportedTracker::Udp(url) => {
-                    self.announce_udp(url, &udp_client, &mut udp_addrs, event)
-                        .await
+                    Box::pin(self.announce_udp(url, &udp_client, &mut udp_addrs, event)).await
                 }
             };
             let worked = result.is_ok();
@@ -543,9 +544,9 @@ impl TrackerComms {
             });
             if worked {
                 match (&tracker, udp_addrs) {
-                    (SupportedTracker::Http(url), _) => self.maybe_scrape_http(url).await,
+                    (SupportedTracker::Http(url), _) => Box::pin(self.maybe_scrape_http(url)).await,
                     (SupportedTracker::Udp(url), Some(addrs)) => {
-                        self.maybe_scrape_udp(url, addrs.first(), &udp_client).await
+                        Box::pin(self.maybe_scrape_udp(url, addrs.first(), &udp_client)).await
                     }
                     _ => {}
                 }

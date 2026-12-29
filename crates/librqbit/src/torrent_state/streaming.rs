@@ -1,3 +1,6 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-29: a smaller table of streams.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{
     collections::VecDeque,
     io::SeekFrom,
@@ -51,10 +54,20 @@ impl StreamState {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct TorrentStreams {
     next_stream_id: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
+}
+
+impl Default for TorrentStreams {
+    fn default() -> Self {
+        Self {
+            next_stream_id: Default::default(),
+            // qbt-rs: every torrent has one of these, nearly always empty (the default is 4 shards
+            // per CPU thread).
+            streams: DashMap::with_shard_amount(2),
+        }
+    }
 }
 
 impl TorrentStreams {

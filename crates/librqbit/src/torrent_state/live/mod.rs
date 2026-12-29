@@ -52,6 +52,7 @@
 //     peers aren't connected to; "cancel" is honoured and a peer's queued requests are bounded
 //     (PeerExtensions::queued_uploads); peers known under another address are reconnected; a
 //     changed file selection wakes idle peers at once.
+//   - 2026-12-29: the speed estimators get one snapshot a second, not ten.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -166,7 +167,7 @@ use self::{
             snapshot::{PeerStatsFilter, PeerStatsSnapshot},
         },
     },
-    peers::PeerStates,
+    peers::{PeerStates, new_peer_table},
     stats::{atomic::AtomicStats, snapshot::StatsSnapshot},
 };
 
@@ -337,7 +338,7 @@ impl TorrentStateLive {
             peers: PeerStates {
                 session_stats: session_stats.peers.clone(),
                 stats: Default::default(),
-                states: Default::default(),
+                states: new_peer_table(),
                 live_outgoing_peers: Default::default(),
                 availability: crate::piece_picker::PieceAvailability::new(
                     lengths.total_pieces() as usize
@@ -414,7 +415,10 @@ impl TorrentStateLive {
                         state
                             .up_speed_estimator
                             .add_snapshot(stats.uploaded_bytes, None, now);
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        // qbt-rs: SpeedEstimator is made for one snapshot a second (its window is
+                        // in seconds). Ten a second for every torrent added up.
+                        drop(state);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
             },
