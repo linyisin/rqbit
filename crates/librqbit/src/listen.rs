@@ -1,5 +1,6 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-22: NAT-PMP port forwarding
 // (ListenerOptions::enable_natpmp_port_forwarding).
+// 2026-12-29: a TCP port used by another program is an error on Windows too (ensure_port_is_free()).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -83,6 +84,29 @@ impl Default for ListenerOptions {
     }
 }
 
+/// qbt-rs: librqbit-dualstack-sockets sets SO_REUSEADDR on TCP listeners. On Windows that lets
+/// two programs listen on the same port: nothing fails, but one of them never gets a connection.
+/// Sockets from std don't have the option, so binding one tells whether the port is taken.
+#[cfg(windows)]
+fn ensure_port_is_free(addr: SocketAddr, dualstack: bool) -> std::io::Result<()> {
+    if addr.port() == 0 {
+        return Ok(());
+    }
+    // An IPv6 socket from std doesn't include IPv4 on Windows.
+    let ipv4 = (dualstack && addr.is_ipv6() && addr.ip().is_unspecified())
+        .then(|| SocketAddr::from(([0, 0, 0, 0], addr.port())));
+    for addr in std::iter::once(addr).chain(ipv4) {
+        use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+        match std::net::TcpListener::bind(addr) {
+            // PermissionDenied: the other program asked for exclusive use of the port.
+            Err(e) if matches!(e.kind(), AddrInUse | PermissionDenied) => return Err(e),
+            // Anything else (no IPv6, for example) is up to the real bind.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl ListenerOptions {
     pub(crate) async fn start(
         mut self,
@@ -107,6 +131,9 @@ impl ListenerOptions {
         };
 
         let tcp_socket = if self.mode.tcp_enabled() {
+            #[cfg(windows)]
+            ensure_port_is_free(listen_addr, !self.ipv4_only)
+                .context("error starting TCP listener")?;
             let listener = TcpListener::bind_tcp(
                 listen_addr,
                 BindOpts {
