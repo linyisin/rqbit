@@ -326,3 +326,31 @@ async fn test_tiers_survive_a_restart_and_an_export() -> anyhow::Result<()> {
     })
     .await
 }
+
+/// A list that is still being saved when its torrent is removed doesn't bring it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_removed_right_after_a_change() -> anyhow::Result<()> {
+    run(async {
+        let trackers = Trackers::new(&[]).await?;
+        let dir = TempDir::with_prefix("rqbit_tiers_removed")?;
+        let session = session(dir.path()).await?;
+        let db = dir.path().join("state").join("session.json");
+        for _ in 0..50 {
+            let torrent = torrent(dir.path(), vec![], false)?;
+            let opts = AddTorrentOptions {
+                paused: true,
+                ..Default::default()
+            };
+            let t = add(&session, torrent, opts).await?;
+            session.set_trackers(&t, trackers.list("a"));
+            session.delete(t.id().into(), false).await?;
+            // The same as a save that comes too late.
+            session.try_update_persistence_metadata(&t).await;
+            let saved = std::fs::read_to_string(&db)?;
+            assert!(!saved.contains(&t.info_hash().as_string()), "{saved}");
+        }
+        session.stop().await;
+        Ok(())
+    })
+    .await
+}

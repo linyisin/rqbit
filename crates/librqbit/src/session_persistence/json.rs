@@ -5,6 +5,8 @@
 //   - 2026-12-29: every file is written next to its final name, synced and renamed, so a crash
 //     or power cut can't leave half a .torrent or session.json. Restoring a session doesn't
 //     rewrite what is already stored, and concurrent changes share one write of session.json.
+//   - 2026-12-29: tracker tiers are stored; an update that comes after a torrent was deleted
+//     does not bring it back.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -174,21 +176,38 @@ impl JsonSessionPersistenceStore {
             bail!("storages other than FilesystemStorageFactory are not supported");
         }
 
-        let trackers = torrent.trackers();
-        let st = SerializedTorrent {
-            trackers: trackers.urls().map(|u| u.to_string()).collect(),
-            tracker_tiers: Some(trackers.iter().map(|t| t.tier).collect()),
-            info_hash: torrent.info_hash(),
-            // we don't serialize this here, but to a file instead.
-            torrent_bytes: Default::default(),
-            only_files: torrent.only_files().clone(),
-            is_paused: torrent.is_paused(),
-            output_folder: torrent.output_folder(),
+        // qbt-rs: built only once the lock is held (see below), so the newest state wins.
+        let current = || {
+            let trackers = torrent.trackers();
+            SerializedTorrent {
+                trackers: trackers.urls().map(|u| u.to_string()).collect(),
+                tracker_tiers: Some(trackers.iter().map(|t| t.tier).collect()),
+                info_hash: torrent.info_hash(),
+                // we don't serialize this here, but to a file instead.
+                torrent_bytes: Default::default(),
+                only_files: torrent.only_files().clone(),
+                is_paused: torrent.is_paused(),
+                output_folder: torrent.output_folder(),
+            }
         };
 
         let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
+        if !write_torrent_file {
+            // A torrent that was deleted meanwhile must not come back.
+            {
+                let mut db = self.db_content.write().await;
+                let st = current();
+                match db.torrents.get_mut(&id) {
+                    Some(stored) if *stored != st => *stored = st,
+                    _ => return Ok(()),
+                }
+            }
+            return self.flush().await;
+        }
+
+        let st = current();
         if self.db_content.read().await.torrents.get(&id) == Some(&st)
-            && (!write_torrent_file || tokio::fs::try_exists(&torrent_bytes_file).await?)
+            && tokio::fs::try_exists(&torrent_bytes_file).await?
         {
             // Nothing new, e.g. a torrent that was just restored from here.
             return Ok(());
@@ -201,7 +220,7 @@ impl JsonSessionPersistenceStore {
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
 
-        if write_torrent_file && !torrent_bytes.is_empty() {
+        if !torrent_bytes.is_empty() {
             write_atomically(&torrent_bytes_file, &torrent_bytes).await?;
         }
 
