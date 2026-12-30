@@ -58,6 +58,7 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.inc(&state);
         }
+        counters.live_peers_changed();
         Self {
             addr,
             state,
@@ -160,6 +161,7 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.dec(&self.state);
         }
+        counters.live_peers_changed();
         // qbt-rs: a live peer's pieces no longer count as available.
         if let PeerState::Live(l) = &self.state {
             counters.availability.remove(&l.bitfield);
@@ -175,8 +177,7 @@ impl Peer {
         }
         // qbt-rs
         if matches!(&self.state, PeerState::Live(_)) || matches!(&new, PeerState::Live(_)) {
-            counters.marks.changed.set();
-            counters.marks.transfers.set();
+            counters.live_peers_changed();
         }
         // qbt-rs (upstream #363): PeerStates::add_if_not_seen needs to know how long it has been
         // waiting.

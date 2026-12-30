@@ -7,6 +7,7 @@ mod e2e_announce_events;
 mod e2e_anonymous_mode;
 mod e2e_another_local_client;
 mod e2e_bitv_on_stop;
+mod e2e_changed_torrents;
 mod e2e_choke_requests;
 mod e2e_choker;
 mod e2e_connect_peer;

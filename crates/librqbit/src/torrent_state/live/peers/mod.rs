@@ -162,12 +162,18 @@ impl PeerStates {
             .flatten()
     }
 
+    /// qbt-rs: to be called after a live peer was added or removed.
+    pub(crate) fn live_peers_changed(&self) {
+        self.marks.changed.set();
+        self.marks.transfers.set();
+    }
+
     pub fn drop_peer(&self, handle: PeerHandle) -> Option<Peer> {
         let p = self.states.remove(&handle).map(|r| r.1)?;
         let s = p.get_state();
         self.stats.dec(s);
         self.session_stats.dec(s);
-        self.marks.changed.set();
+        self.live_peers_changed();
 
         Some(p)
     }

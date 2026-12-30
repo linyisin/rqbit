@@ -924,10 +924,10 @@ impl ManagedTorrent {
 
     /// qbt-rs: see `TorrentStateLive::sample_speed`.
     pub(crate) fn sample_speed(&self, now: std::time::Instant) {
-        if let ManagedTorrentState::Live(live) = &self.locked.read().state {
-            if live.sample_speed(now) {
-                self.shared.marks.transfers.set();
-            }
+        if let ManagedTorrentState::Live(live) = &self.locked.read().state
+            && live.sample_speed(now)
+        {
+            self.shared.marks.transfers.set();
         }
     }
 
