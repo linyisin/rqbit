@@ -150,3 +150,129 @@ async fn slots() -> anyhow::Result<()> {
     drop(dirs);
     Ok(())
 }
+
+/// Peers that become interested at the same time don't all get the same free slot. The next round
+/// would take the surplus back, so there is none here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_upload_slots_hold_when_peers_connect_at_once() -> anyhow::Result<()> {
+    setup_test_logging();
+    let seed_dir = tempfile::TempDir::with_prefix("rqbit_slots_seed").unwrap();
+    let file = seed_dir.path().join("data.bin");
+    create_new_file_with_random_content(&file, 256 * 1024);
+    let options = CreateTorrentOptions {
+        piece_length: Some(16 * 1024),
+        ..Default::default()
+    };
+    let torrent = create_torrent(&file, options, &BlockingSpawner::new(1)).await?;
+    let bytes = torrent.as_bytes()?;
+    let seeder = Session::new_with_opts(
+        seed_dir.path().to_owned(),
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_local_service_discovery: true,
+            choke_interval: Some(Duration::from_secs(600)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    seeder.set_upload_slots(Some(1), None);
+    let options = AddTorrentOptions {
+        overwrite: true,
+        disable_trackers: true,
+        // Nobody finishes, so nobody gives the slot back.
+        ratelimits: LimitsConfig {
+            download_bps: None,
+            upload_bps: NonZeroU32::new(16 * 1024),
+        },
+        ..Default::default()
+    };
+    let seeding = seeder
+        .add_torrent(AddTorrent::from_bytes(bytes.clone()), Some(options))
+        .await?
+        .into_handle()
+        .context("handle")?;
+    timeout(Duration::from_secs(20), seeding.wait_until_completed())
+        .await
+        .context("seeder check")??;
+    let address = seeder.listen_addr().context("seeder must listen")?;
+    let live = seeding.live().context("seeder live")?;
+
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        let dir = tempfile::TempDir::with_prefix("rqbit_slots_dl").unwrap();
+        let options = SessionOptions {
+            dht: None,
+            persistence: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            ..Default::default()
+        };
+        let client = Session::new_with_opts(dir.path().to_owned(), options).await?;
+        clients.push((client, dir));
+    }
+    let added = clients.iter().map(|(client, _)| {
+        let options = AddTorrentOptions {
+            initial_peers: Some(vec![address]),
+            disable_trackers: true,
+            ..Default::default()
+        };
+        let (client, bytes) = (client.clone(), bytes.clone());
+        tokio::spawn(async move {
+            client
+                .add_torrent(AddTorrent::from_bytes(bytes), Some(options))
+                .await
+                .map(|_| ())
+        })
+    });
+    for added in added.collect::<Vec<_>>() {
+        added.await??;
+    }
+    let all_interested = async {
+        while live
+            .choke_candidates()
+            .iter()
+            .filter(|(_, c)| c.interested)
+            .count()
+            < clients.len()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), all_interested)
+        .await
+        .context("everybody should be interested")?;
+    assert_eq!(live.unchoked_peers(), 1);
+
+    // The same again, many times and closer together.
+    let peers: Vec<_> = live
+        .choke_candidates()
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
+    for _ in 0..200 {
+        for peer in &peers {
+            live.set_choke_state(*peer, crate::choker::ChokeState::Choked, false);
+        }
+        let start = std::sync::Barrier::new(peers.len());
+        std::thread::scope(|s| {
+            for peer in &peers {
+                s.spawn(|| {
+                    start.wait();
+                    live.unchoke_if_slot_free(*peer);
+                });
+            }
+        });
+        assert_eq!(live.unchoked_peers(), 1, "one slot");
+    }
+    for (client, _) in &clients {
+        client.stop().await;
+    }
+    seeder.stop().await;
+    Ok(())
+}

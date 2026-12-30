@@ -1344,6 +1344,24 @@ impl TorrentStateLive {
         self.peers.stats.unchoked.load(Ordering::Relaxed)
     }
 
+    /// qbt-rs: libtorrent's preemptive unchoke: a peer that becomes interested gets a free upload
+    /// slot right away.
+    pub(crate) fn unchoke_if_slot_free(&self, addr: PeerHandle) {
+        if self.torrent().options.disable_upload() {
+            return;
+        }
+        let Some(session) = self.torrent().session.upgrade() else {
+            return;
+        };
+        let _assigning = session.upload_slots.assigning.lock();
+        let (global, per_torrent) = session.upload_slots.get();
+        let in_torrent = self.peers.stats.unchoked.load(Ordering::Relaxed);
+        let in_session = self.peers.session_stats.unchoked.load(Ordering::Relaxed);
+        if global.is_none_or(|g| in_session < g) && per_torrent.is_none_or(|p| in_torrent < p) {
+            self.set_choke_state(addr, crate::choker::ChokeState::Unchoked, false);
+        }
+    }
+
     /// qbt-rs: choke or unchoke a live peer (sends the message when it changes). `new_round`
     /// starts a new byte-counting round for the choker.
     pub(crate) fn set_choke_state(
@@ -2892,26 +2910,7 @@ impl PeerHandler {
         self.state.peers.mark_peer_interested(self.addr, true);
         self.state.super_seed_fill(self.addr);
         self.send_allowed_fast_set();
-        // qbt-rs: libtorrent's preemptive unchoke: a free upload slot is given right away.
-        if self.state.torrent().options.disable_upload() {
-            return;
-        }
-        if let Some(session) = self.state.torrent().session.upgrade() {
-            let (global, per_torrent) = session.upload_slots.get();
-            let torrent_unchoked = self.state.peers.stats.unchoked.load(Ordering::Relaxed);
-            let session_unchoked = self
-                .state
-                .peers
-                .session_stats
-                .unchoked
-                .load(Ordering::Relaxed);
-            if global.is_none_or(|g| session_unchoked < g)
-                && per_torrent.is_none_or(|p| torrent_unchoked < p)
-            {
-                self.state
-                    .set_choke_state(self.addr, crate::choker::ChokeState::Unchoked, false);
-            }
-        }
+        self.state.unchoke_if_slot_free(self.addr);
     }
 
     fn on_i_am_unchoked(&self) {

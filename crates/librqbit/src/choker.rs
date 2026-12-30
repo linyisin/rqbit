@@ -62,6 +62,9 @@ pub const DEFAULT_TORRENT_UPLOAD_SLOTS: u32 = 4;
 pub struct UploadSlots {
     global: AtomicU32,
     per_torrent: AtomicU32,
+    /// Held from counting the used slots until they are given out: peers that become interested at
+    /// the same time would all see the same free slot.
+    pub(crate) assigning: parking_lot::Mutex<()>,
 }
 
 impl Default for UploadSlots {
@@ -69,6 +72,7 @@ impl Default for UploadSlots {
         Self {
             global: AtomicU32::new(DEFAULT_GLOBAL_UPLOAD_SLOTS),
             per_torrent: AtomicU32::new(DEFAULT_TORRENT_UPLOAD_SLOTS),
+            assigning: Default::default(),
         }
     }
 }
@@ -216,6 +220,7 @@ pub(crate) async fn task_choker(
 /// One round over every live torrent of the session.
 pub(crate) fn run_round(session: &Arc<crate::Session>, rotate_optimistic: bool) {
     let lives: Vec<_> = session.with_torrents(|it| it.filter_map(|(_, t)| t.live()).collect());
+    let assigning = session.upload_slots.assigning.lock();
     let mut owners = Vec::new();
     let mut candidates = Vec::new();
     for (torrent, live) in lives.iter().enumerate() {
@@ -232,9 +237,13 @@ pub(crate) fn run_round(session: &Arc<crate::Session>, rotate_optimistic: bool) 
     }
     let (global, per_torrent) = session.upload_slots.get();
     let states = plan(&candidates, global, per_torrent, rotate_optimistic);
-    for ((torrent, addr), state) in owners.into_iter().zip(states) {
+    // Slots are taken back before they are given to others.
+    let mut changes: Vec<_> = owners.into_iter().zip(states).collect();
+    changes.sort_by_key(|(_, state)| state.is_unchoked());
+    for ((torrent, addr), state) in changes {
         lives[torrent].set_choke_state(addr, state, true);
     }
+    drop(assigning);
     // Super seeding: peers that lost interest get another piece.
     for live in &lives {
         live.super_seed_tick();
