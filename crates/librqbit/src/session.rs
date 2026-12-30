@@ -60,7 +60,7 @@
 //     Trackers added to a torrent that is still being checked aren't forgotten any more, and
 //     set_trackers() saves the list. The tracker stream doesn't keep its session alive.
 //   - 2026-12-31: torrents are found by info hash without looking through all of them;
-//     take_changed_torrents(), torrent_count().
+//     take_changed_torrents(), torrent_count(); a session is restored on all threads.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -1291,7 +1291,8 @@ impl Session {
 
                 let mut ps = persistence.stream_all().await?;
                 let mut added_all = false;
-                let mut futs = FuturesUnordered::new();
+                // qbt-rs: tasks, so that they run on all threads (before: futures of this one).
+                let mut futs = tokio::task::JoinSet::new();
 
                 while !added_all || !futs.is_empty() {
                     // NOTE: this closure exists purely to workaround rustfmt screwing up when inlining it.
@@ -1299,8 +1300,8 @@ impl Session {
                         debug_span!(parent: session.rs(), "add_torrent", info_hash=?info_hash)
                     };
                     tokio::select! {
-                        Some(res) = futs.next(), if !futs.is_empty() => {
-                            if let Err(e) = res {
+                        Some(res) = futs.join_next(), if !futs.is_empty() => {
+                            if let Err(e) = res.map_err(anyhow::Error::from).flatten() {
                                 error!("error adding torrent to session: {e:#}");
                             }
                         }
@@ -1333,9 +1334,12 @@ impl Session {
                                         });
                                         continue;
                                     }
-                                    let fut = session.add_torrent(add_torrent, Some(opts));
-                                    let fut = fut.instrument(span);
-                                    futs.push(fut);
+                                    let session = session.clone();
+                                    let fut = async move {
+                                        session.add_torrent(add_torrent, Some(opts)).await?;
+                                        Ok(())
+                                    };
+                                    futs.spawn(fut.instrument(span));
                                 },
                                 None => added_all = true
                             };
@@ -1908,12 +1912,7 @@ impl Session {
         // qbt-rs: look for a duplicate first (qBittorrent does), so adding a magnet link of a torrent
         // we already have doesn't fetch its metadata from peers again.
         if !opts.list_only
-            && let Some((id, handle)) = self
-                .db
-                .read()
-                .torrents
-                .iter()
-                .find_map(|(id, t)| (t.info_hash() == info_hash).then(|| (*id, t.clone())))
+            && let Some(handle) = self.db.read().by_hash(&info_hash).cloned()
         {
             if opts.merge_trackers_on_duplicate {
                 self.merge_trackers_into(
@@ -1923,7 +1922,7 @@ impl Session {
                     metadata.as_ref().is_some_and(|m| m.info.info().private),
                 );
             }
-            return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
+            return Ok(AddTorrentResponse::AlreadyManaged(handle.id(), handle));
         }
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);

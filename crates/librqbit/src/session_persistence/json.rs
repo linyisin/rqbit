@@ -7,6 +7,7 @@
 //     rewrite what is already stored, and concurrent changes share one write of session.json.
 //   - 2026-12-29: tracker tiers are stored; an update that comes after a torrent was deleted
 //     does not bring it back.
+//   - 2026-12-31: stream_all() reads several torrents at once.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -323,21 +324,15 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
             .get(&id)
             .cloned()
             .context("no torrent found")?;
-        let mut buf = Vec::new();
         let torrent_bytes_filename = self.torrent_bytes_filename(&st.info_hash);
-        let mut torrent_bytes_file = match tokio::fs::File::open(&torrent_bytes_filename).await {
-            Ok(f) => f,
+        // qbt-rs: in one go; opening, reading and closing were each sent to another thread.
+        match tokio::fs::read(&torrent_bytes_filename).await {
+            Ok(bytes) => st.torrent_bytes = bytes.into(),
             Err(e) => {
-                warn!(error=?e, filename=?torrent_bytes_filename, "error opening torrent bytes file");
-                return Ok(st);
+                warn!(error=?e, filename=?torrent_bytes_filename, "error reading torrent bytes file");
             }
-        };
-        if let Err(e) = torrent_bytes_file.read_to_end(&mut buf).await {
-            warn!(error=?e, filename=?torrent_bytes_filename, "error reading torrent bytes file");
-        } else {
-            st.torrent_bytes = buf.into();
         }
-        return Ok(st);
+        Ok(st)
     }
 
     async fn stream_all(
@@ -351,8 +346,11 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
             .keys()
             .copied()
             .collect_vec();
+        // qbt-rs: several at a time (before: one after the other).
+        const AT_ONCE: usize = 32;
         Ok(futures::stream::iter(all_ids)
-            .then(move |id| async move { self.get(id).await.map(move |st| (id, st)) })
+            .map(move |id| async move { self.get(id).await.map(move |st| (id, st)) })
+            .buffered(AT_ONCE)
             .boxed())
     }
 
