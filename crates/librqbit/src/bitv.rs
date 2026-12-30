@@ -2,7 +2,7 @@
 // flushes it has queued and not yet written (PendingFlushes), so Session::stop can wait for them
 // instead of hoping one second is enough (upstream #735).
 // 2026-12-29: the bitfield isn't forced to the disk any more, see DiskBackedBitV.
-// 2026-12-31: the flushing task and the open file exist only while there is something to write.
+// 2026-12-31: the flushing task exists only while there is something to write.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -73,8 +73,10 @@ pub struct DiskBackedBitV {
 }
 
 /// qbt-rs: what the flushes of a DiskBackedBitV need. The task that writes runs only while there
-/// is something to write, and the file is open only then: every torrent has one of these.
+/// is something to write: every torrent has one of these.
 struct BitVFile {
+    /// Kept open: by the time an old bitfield is flushed, another file may have its name.
+    file: std::fs::File,
     filename: PathBuf,
     spawner: BlockingSpawner,
     pending: Arc<PendingFlushes>,
@@ -125,15 +127,7 @@ impl BitVFile {
             // Blocking file to avoid double-buffering and double-memcpy.
             let written = self
                 .spawner
-                .block_in_place_with_semaphore(|| {
-                    // Not created: the torrent may have been deleted meanwhile.
-                    let file = std::fs::OpenOptions::new().write(true).open(&self.filename);
-                    match file {
-                        Ok(file) => file.pwrite_all(0, snapshot.as_raw_slice()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(e) => Err(e.into()),
-                    }
-                })
+                .block_in_place_with_semaphore(|| self.file.pwrite_all(0, snapshot.as_raw_slice()))
                 .await;
             let filename = &self.filename;
             if let Err(e) = written {
@@ -184,9 +178,17 @@ impl DiskBackedBitV {
             .with_context(|| format!("error reading {filename:?}"))?;
         let bv = BitVec::from_vec(buf).into_boxed_bitslice();
 
+        let file = spawner
+            .block_in_place_with_semaphore(|| {
+                std::fs::OpenOptions::new().write(true).open(&filename)
+            })
+            .await
+            .with_context(|| format!("error opening {filename:?}"))?;
+
         Ok(Self {
             bv,
             file: Arc::new(BitVFile {
+                file,
                 filename,
                 spawner,
                 pending,
@@ -261,5 +263,27 @@ impl BitV for Box<dyn BitV> {
 
     fn into_dyn(self) -> Box<dyn BitV> {
         self
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The torrent was removed and added again before the old bitfield was written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_flush_leaves_the_new_file_alone() -> anyhow::Result<()> {
+        let dir = tempfile::TempDir::with_prefix("rqbit_bitv")?;
+        let filename = dir.path().join("a.bitv");
+        std::fs::write(&filename, [0xff])?;
+        let pending = Arc::new(PendingFlushes::default());
+        let old = DiskBackedBitV::new(filename.clone(), BlockingSpawner::new(1), pending.clone());
+        let old = old.await?;
+        std::fs::remove_file(&filename)?;
+        std::fs::write(&filename, [0])?;
+        drop(old);
+        pending.wait().await;
+        assert_eq!(std::fs::read(&filename)?, [0]);
+        Ok(())
     }
 }
