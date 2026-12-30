@@ -1305,28 +1305,18 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
                     weak
                 };
 
-                loop {
-                    match timeout(Duration::from_secs(5), peer_rx.next()).await {
-                        Ok(Some(peer)) => {
-                            trace!(?peer, "received peer");
-                            let live = match live.upgrade() {
-                                Some(live) => live,
-                                None => return Ok(()),
-                            };
-                            live.add_peer_if_not_seen(peer)?;
-                        }
-                        Ok(None) => {
-                            debug!("peer_rx closed, closing peer adder");
-                            return Ok(());
-                        }
-                        // If timeout, check if the torrent is live.
-                        Err(_) if live.strong_count() == 0 => {
-                            debug!("timed out waiting for peers, torrent isn't live, closing peer adder");
-                            return Ok(());
-                        }
-                        Err(_) => continue,
-                    }
+                // qbt-rs: ends when the live state is dropped (its cancellation token), instead of
+                // checking every 5 seconds whether it was: thousands of torrents wait here.
+                while let Some(peer) = peer_rx.next().await {
+                    trace!(?peer, "received peer");
+                    let live = match live.upgrade() {
+                        Some(live) => live,
+                        None => return Ok(()),
+                    };
+                    live.add_peer_if_not_seen(peer)?;
                 }
+                debug!("peer_rx closed, closing peer adder");
+                Ok(())
             }
         },
     );

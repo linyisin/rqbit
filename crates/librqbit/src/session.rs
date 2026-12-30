@@ -1774,6 +1774,11 @@ impl Session {
         self.marked(&self.marks.changed, |marks| &marks.changed)
     }
 
+    /// qbt-rs: whether [`take_changed_torrents`](Self::take_changed_torrents) has something.
+    pub fn has_changed_torrents(&self) -> bool {
+        !self.marks.changed.is_empty()
+    }
+
     pub(crate) fn take_transferring_torrents(&self) -> Vec<ManagedTorrentHandle> {
         self.marked(&self.marks.transfers, |marks| &marks.transfers)
     }

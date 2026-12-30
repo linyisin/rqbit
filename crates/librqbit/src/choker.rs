@@ -219,7 +219,11 @@ pub(crate) async fn task_choker(
 
 /// One round over every live torrent of the session.
 pub(crate) fn run_round(session: &Arc<crate::Session>, rotate_optimistic: bool) {
-    let lives: Vec<_> = session.with_torrents(|it| it.filter_map(|(_, t)| t.live()).collect());
+    // Most torrents have no peers.
+    let lives: Vec<_> = session.with_torrents(|it| {
+        it.filter_map(|(_, t)| t.live().filter(|live| live.has_live_peers()))
+            .collect()
+    });
     let assigning = session.upload_slots.assigning.lock();
     let mut owners = Vec::new();
     let mut candidates = Vec::new();

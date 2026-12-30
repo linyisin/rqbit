@@ -320,6 +320,13 @@ pub struct TorrentStateLive {
 /// qbt-rs: a block that waits for the upload limit, and where to send it then.
 type QueuedUpload = (PeerHandle, PeerTx, ChunkInfo);
 
+/// qbt-rs: tasks that don't keep the live state alive end with it, however it ends.
+impl Drop for TorrentStateLive {
+    fn drop(&mut self) {
+        self.cancellation_token.cancel();
+    }
+}
+
 impl TorrentStateLive {
     fn max_request_window(&self) -> usize {
         self.shared
@@ -1308,6 +1315,10 @@ impl TorrentStateLive {
                 return; // nothing left to offer
             }
         }
+    }
+
+    pub(crate) fn has_live_peers(&self) -> bool {
+        self.peers.stats.live.load(Ordering::Relaxed) > 0
     }
 
     /// qbt-rs: run by the choker every round: a peer that has not been interested for 10 s gets

@@ -20,6 +20,10 @@ pub(crate) struct MarkedTorrents {
 }
 
 impl MarkedTorrents {
+    pub fn is_empty(&self) -> bool {
+        self.ids.lock().is_empty()
+    }
+
     /// The caller has to [`clear`](Mark::clear) the marks before it looks at the torrents.
     pub fn take(&self) -> Vec<TorrentId> {
         std::mem::take(&mut *self.ids.lock())
