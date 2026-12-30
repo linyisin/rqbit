@@ -1,5 +1,6 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-27: a wasted_bytes counter
 // (qBittorrent's "session waste": redundant blocks and pieces that failed the hash check).
+// 2026-12-31: the session's updater also samples the speeds of the torrents.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -70,6 +71,10 @@ impl Session {
                             .down_speed_estimator
                             .add_snapshot(fetched, None, now);
                         s.stats.up_speed_estimator.add_snapshot(uploaded, None, now);
+                        // qbt-rs: the torrents' speeds too, instead of a task for each torrent.
+                        for torrent in s.take_transferring_torrents() {
+                            torrent.sample_speed(now);
+                        }
                     }
                 }
             },

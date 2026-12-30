@@ -1,3 +1,6 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-31: SpeedEstimator::clear().
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicU64, Ordering},
@@ -33,6 +36,13 @@ impl SpeedEstimator {
             bytes_per_second: Default::default(),
             time_remaining_millis: Default::default(),
         }
+    }
+
+    /// qbt-rs: starts over, with a speed of 0.
+    pub fn clear(&self) {
+        self.latest_per_second_snapshots.lock().clear();
+        self.bytes_per_second.store(0, Ordering::Relaxed);
+        self.time_remaining_millis.store(0, Ordering::Relaxed);
     }
 
     pub fn time_remaining(&self) -> Option<Duration> {

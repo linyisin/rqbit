@@ -354,6 +354,8 @@ impl TorrentStateLive {
             counters.fetched_bytes.fetch_add(n, Ordering::Relaxed);
             seed.downloaded.fetch_add(n, Ordering::Relaxed);
             self.stats.fetched_bytes.fetch_add(n, Ordering::Relaxed);
+            self.shared.marks.changed.set();
+            self.shared.marks.transfers.set();
             self.session_stats
                 .counters
                 .fetched_bytes

@@ -98,6 +98,7 @@ pub mod web_seed;
 
 pub mod storage;
 mod stream_connect;
+mod torrent_marks;
 mod torrent_state;
 #[cfg(feature = "tracing-subscriber-utils")]
 pub mod tracing_subscriber_config_utils;
@@ -124,8 +125,8 @@ pub use session::{
 };
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::{
-    ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
-    TorrentStatsState, V2_PIECE_LAYERS_MISSING,
+    ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentActivity, TorrentMetadata,
+    TorrentStats, TorrentStatsState, V2_PIECE_LAYERS_MISSING,
 };
 pub use type_aliases::FileInfos;
 // qbt-rs: per-tracker status (see ManagedTorrent::tracker_statuses()) and tracker tiers.

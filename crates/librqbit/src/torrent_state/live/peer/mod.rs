@@ -173,6 +173,11 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
         }
+        // qbt-rs
+        if matches!(&self.state, PeerState::Live(_)) || matches!(&new, PeerState::Live(_)) {
+            counters.marks.changed.set();
+            counters.marks.transfers.set();
+        }
         // qbt-rs (upstream #363): PeerStates::add_if_not_seen needs to know how long it has been
         // waiting.
         self.stats.dead_since = match (&self.state, &new) {

@@ -28,6 +28,7 @@
 //     (on_check_done; start_torrent moved out of ManagedTorrent::start).
 //   - 2026-12-29: files whose names differ only in case don't share a file on Windows and macOS.
 //   - 2026-12-29: the trackers have an order and tiers (TrackerList), also when exported.
+//   - 2026-12-31: activity(), stats_without_files().
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 pub mod initializing;
@@ -247,6 +248,8 @@ pub const V2_PIECE_LAYERS_MISSING: &str = "BitTorrent v2 torrent without valid p
 // of stuff, but it shouldn't access the state.
 pub struct ManagedTorrentShared {
     pub id: TorrentId,
+    /// qbt-rs: see Session::take_changed_torrents().
+    pub(crate) marks: Arc<crate::torrent_marks::TorrentMarks>,
     pub info_hash: Id20,
     /// qbt-rs: status of each tracker (announce results, scrape counts).
     pub tracker_statuses: tracker_comms::TrackerStatuses,
@@ -276,6 +279,20 @@ impl ManagedTorrentShared {
     pub(crate) fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }
+}
+
+/// qbt-rs: see [`ManagedTorrent::activity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TorrentActivity {
+    state: u8,
+    paused: bool,
+    moving: bool,
+    has_metadata: bool,
+    trackers: u64,
+    /// Fetched, uploaded, downloaded and checked.
+    transferred: [u64; 3],
+    /// Connected peers, and the seeds among them.
+    peers: (u32, u32),
 }
 
 pub struct ManagedTorrent {
@@ -399,7 +416,7 @@ impl ManagedTorrent {
     /// files, which Windows needs before they can be renamed) and leaves it in a placeholder
     /// error state until `restore_after_move()`. Returns the user's paused intention.
     pub(crate) fn stop_for_move(&self) -> anyhow::Result<bool> {
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         let was_paused = g.paused;
         match &g.state {
             ManagedTorrentState::Initializing(_) => {
@@ -458,8 +475,15 @@ impl ManagedTorrent {
         f(&self.locked.read().state)
     }
 
+    /// qbt-rs: marked while the lock is held, so whoever looks because of the mark sees the change.
+    fn locked_mut(&self) -> parking_lot::RwLockWriteGuard<'_, ManagedTorrentLocked> {
+        let g = self.locked.write();
+        self.shared.marks.changed.set();
+        g
+    }
+
     pub(crate) fn with_state_mut<R>(&self, f: impl FnOnce(&mut ManagedTorrentState) -> R) -> R {
-        f(&mut self.locked.write().state)
+        f(&mut self.locked_mut().state)
     }
 
     pub(crate) fn with_chunk_tracker<R>(
@@ -560,7 +584,7 @@ impl ManagedTorrent {
     }
 
     fn stop_with_error(&self, error: anyhow::Error) {
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
 
         match g.state.take() {
             ManagedTorrentState::Live(live) => {
@@ -609,7 +633,7 @@ impl ManagedTorrent {
             .session
             .upgrade()
             .context("session is dead, cannot start torrent")?;
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         g.paused = start_paused;
         let cancellation_token = session.cancellation_token().child_token();
 
@@ -626,7 +650,7 @@ impl ManagedTorrent {
         token: &CancellationToken,
     ) -> Option<anyhow::Result<()>> {
         // start() and pause() hold this lock too, so what is decided here is up to date.
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         if !matches!(&g.state, ManagedTorrentState::Initializing(i) if Arc::ptr_eq(i, init)) {
             debug!("no need to start torrent anymore, as it switched state from initializing");
             return Some(Ok(()));
@@ -678,7 +702,7 @@ impl ManagedTorrent {
     }
 
     fn reset_to_initializing(&self, clear_have: bool) -> anyhow::Result<bool> {
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         let was_paused = g.paused;
         match &g.state {
             ManagedTorrentState::Initializing(_) => bail!("torrent is already being checked"),
@@ -736,7 +760,7 @@ impl ManagedTorrent {
                 bail!("expected {files} file priorities, got {}", p.len());
             }
         }
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         g.file_priorities = priorities;
         if let ManagedTorrentState::Live(live) = &g.state {
             live.set_piece_picking(
@@ -752,7 +776,7 @@ impl ManagedTorrent {
     /// first. Applied immediately if live and kept across pause/unpause; not persisted by the
     /// session.
     pub fn set_sequential_download(&self, enabled: bool) {
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         g.sequential = enabled;
         if let ManagedTorrentState::Live(live) = &g.state {
             live.set_piece_picking(
@@ -770,7 +794,7 @@ impl ManagedTorrent {
     /// qbt-rs: download the first and last pieces of every file first (qBittorrent's
     /// "Download first and last pieces first"). Same lifetime as `set_sequential_download`.
     pub fn set_first_last_piece_priority(&self, enabled: bool) {
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         g.first_last_piece = enabled;
         if let ManagedTorrentState::Live(live) = &g.state {
             live.set_piece_picking(
@@ -790,7 +814,7 @@ impl ManagedTorrent {
     /// less upload. Only works while we have every piece; peers already connected are not
     /// affected when it is turned on.
     pub fn set_super_seeding(&self, enabled: bool) {
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         g.super_seeding = enabled;
         if let ManagedTorrentState::Live(live) = &g.state {
             live.set_super_seeding(enabled);
@@ -829,7 +853,7 @@ impl ManagedTorrent {
         if self.is_moving() {
             bail!("torrent storage is being moved");
         }
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         match &g.state {
             ManagedTorrentState::Live(live) => {
                 let paused = live.pause()?;
@@ -857,6 +881,57 @@ impl ManagedTorrent {
 
     /// Get stats.
     pub fn stats(&self) -> TorrentStats {
+        self.stats_with(true)
+    }
+
+    /// qbt-rs: [`stats`](Self::stats) without `file_progress`, which is empty.
+    pub fn stats_without_files(&self) -> TorrentStats {
+        self.stats_with(false)
+    }
+
+    /// qbt-rs: cheap to compare with an earlier one: as long as it is the same, `stats()`, the
+    /// state and the tracker statuses are too, except for changes that were asked for (selected
+    /// files, limits...) and for the progress of the initial check.
+    pub fn activity(&self) -> TorrentActivity {
+        let g = self.locked.read();
+        let mut activity = TorrentActivity {
+            state: 0,
+            paused: g.paused,
+            moving: self.is_moving(),
+            has_metadata: self.metadata.load().is_some(),
+            trackers: self.shared.tracker_statuses.version(),
+            transferred: [0; 3],
+            peers: Default::default(),
+        };
+        activity.state = match &g.state {
+            ManagedTorrentState::Initializing(_) => 1,
+            ManagedTorrentState::Paused(_) => 2,
+            ManagedTorrentState::Live(live) => {
+                let stats = live.stats_snapshot();
+                activity.transferred = [
+                    stats.fetched_bytes,
+                    stats.uploaded_bytes,
+                    stats.downloaded_and_checked_bytes,
+                ];
+                activity.peers = (stats.peer_stats.live, stats.peer_stats.live_seeders);
+                3
+            }
+            ManagedTorrentState::Error(_) => 4,
+            ManagedTorrentState::None => 0,
+        };
+        activity
+    }
+
+    /// qbt-rs: see `TorrentStateLive::sample_speed`.
+    pub(crate) fn sample_speed(&self, now: std::time::Instant) {
+        if let ManagedTorrentState::Live(live) = &self.locked.read().state {
+            if live.sample_speed(now) {
+                self.shared.marks.transfers.set();
+            }
+        }
+    }
+
+    fn stats_with(&self, files: bool) -> TorrentStats {
         use stats::TorrentStatsState as S;
         let mut resp = TorrentStats {
             total_bytes: self
@@ -887,7 +962,9 @@ impl ManagedTorrent {
                     resp.total_bytes = hns.total();
                     resp.progress_bytes = hns.progress();
                     resp.finished = hns.finished();
-                    resp.file_progress = p.chunk_tracker.per_file_have_bytes().to_owned();
+                    if files {
+                        resp.file_progress = p.chunk_tracker.per_file_have_bytes().to_owned();
+                    }
                 }
                 ManagedTorrentState::Live(l) => {
                     resp.state = S::Live;
@@ -897,12 +974,14 @@ impl ManagedTorrent {
                     resp.progress_bytes = hns.progress();
                     resp.finished = hns.finished();
                     resp.uploaded_bytes = l.get_uploaded_bytes();
-                    resp.file_progress = l
-                        .lock_read("file_progress")
-                        .get_chunks()
-                        .ok()
-                        .map(|c| c.per_file_have_bytes().to_owned())
-                        .unwrap_or_default();
+                    if files {
+                        resp.file_progress = l
+                            .lock_read("file_progress")
+                            .get_chunks()
+                            .ok()
+                            .map(|c| c.per_file_have_bytes().to_owned())
+                            .unwrap_or_default();
+                    }
                     resp.live = Some(live_stats);
                 }
                 ManagedTorrentState::Error(e) => {
@@ -984,7 +1063,7 @@ impl ManagedTorrent {
         // - if already finished: need to pause, then unpause (to reopen files etc)
         // if paused, need to update chunk tracker
 
-        let mut g = self.locked.write();
+        let mut g = self.locked_mut();
         match &mut g.state {
             ManagedTorrentState::Initializing(_) => bail!("can't update initializing torrent"),
             ManagedTorrentState::Error(_) => {}

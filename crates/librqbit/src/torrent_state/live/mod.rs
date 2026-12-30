@@ -64,6 +64,7 @@
 //     (chunk_to_receive).
 //   - 2026-12-29: with an upload limit, the peers take turns (FairQueue); a silent peer is
 //     disconnected after 120 s, not 10.
+//   - 2026-12-31: the session samples the speeds (sample_speed) instead of a task per torrent.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -261,6 +262,21 @@ pub enum AddIncomingPeerResult {
     ConcurrencyLimitReached,
 }
 
+/// qbt-rs: the state of [`TorrentStateLive::sample_speed`].
+#[derive(Default)]
+struct SpeedSamples {
+    /// Bytes fetched and uploaded.
+    last: Option<(u64, u64)>,
+    /// Samples to take after the last transfer, until the speed is 0 again.
+    left: u32,
+}
+
+impl SpeedSamples {
+    const INTERVAL: Duration = Duration::from_secs(1);
+    /// The estimator's window.
+    const KEEP: u32 = 5;
+}
+
 pub struct TorrentStateLive {
     peers: PeerStates,
     pub(crate) shared: Arc<ManagedTorrentShared>,
@@ -286,6 +302,8 @@ pub struct TorrentStateLive {
 
     down_speed_estimator: SpeedEstimator,
     up_speed_estimator: SpeedEstimator,
+    /// qbt-rs: see [`TorrentStateLive::sample_speed`].
+    speed_samples: Mutex<SpeedSamples>,
     cancellation_token: CancellationToken,
 
     session_stats: Arc<SessionStats>,
@@ -354,6 +372,7 @@ impl TorrentStateLive {
                 availability: crate::piece_picker::PieceAvailability::new(
                     lengths.total_pieces() as usize
                 ),
+                marks: paused.shared.marks.clone(),
             },
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
@@ -390,6 +409,7 @@ impl TorrentStateLive {
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
+            speed_samples: Default::default(),
             cancellation_token,
             have_broadcast_tx,
             session_stats,
@@ -401,39 +421,6 @@ impl TorrentStateLive {
             ratelimits,
             super_seeding: AtomicBool::new(false),
         });
-
-        state.spawn(
-            debug_span!(parent: state.shared.span.clone(), "speed_estimator_updater"),
-            format!("[{}]speed_estimator_updater", state.shared.id),
-            {
-                let state = Arc::downgrade(&state);
-                async move {
-                    loop {
-                        let state = match state.upgrade() {
-                            Some(state) => state,
-                            None => return Ok(()),
-                        };
-                        let now = Instant::now();
-                        let stats = state.stats_snapshot();
-                        let fetched = stats.fetched_bytes;
-                        let remaining = state
-                            .lock_read("get_remaining_bytes")
-                            .get_chunks()?
-                            .get_remaining_bytes();
-                        state
-                            .down_speed_estimator
-                            .add_snapshot(fetched, Some(remaining), now);
-                        state
-                            .up_speed_estimator
-                            .add_snapshot(stats.uploaded_bytes, None, now);
-                        // qbt-rs: SpeedEstimator is made for one snapshot a second (its window is
-                        // in seconds). Ten a second for every torrent added up.
-                        drop(state);
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            },
-        );
 
         state.spawn(
             debug_span!(parent: state.shared.span.clone(), "peer_adder"),
@@ -460,6 +447,41 @@ impl TorrentStateLive {
         fut: impl std::future::Future<Output = crate::Result<()>> + Send + 'static,
     ) {
         spawn_with_cancel(span, name, self.cancellation_token.clone(), fut);
+    }
+
+    /// qbt-rs: called by the session once a second as long as it returns true, and again when the
+    /// torrent may transfer something (TorrentMarks::transfers), instead of a task per torrent.
+    pub(crate) fn sample_speed(&self, now: Instant) -> bool {
+        let fetched = self.stats.fetched_bytes.load(Ordering::Relaxed);
+        let uploaded = self.stats.uploaded_bytes.load(Ordering::Relaxed);
+        let mut samples = self.speed_samples.lock();
+        let last = samples.last.replace((fetched, uploaded)).unwrap_or((0, 0));
+        if last != (fetched, uploaded) {
+            if samples.left == 0 {
+                // Speeds are computed from the first sample on: what it was before the transfer.
+                let before = now.checked_sub(SpeedSamples::INTERVAL).unwrap_or(now);
+                self.down_speed_estimator.add_snapshot(last.0, None, before);
+                self.up_speed_estimator.add_snapshot(last.1, None, before);
+            }
+            samples.left = SpeedSamples::KEEP;
+        } else if samples.left > 0 {
+            samples.left -= 1;
+            if samples.left == 0 {
+                self.down_speed_estimator.clear();
+                self.up_speed_estimator.clear();
+            }
+        }
+        if samples.left > 0 {
+            let remaining = self
+                .lock_read("get_remaining_bytes")
+                .get_chunks()
+                .ok()
+                .map(|c| c.get_remaining_bytes());
+            self.down_speed_estimator
+                .add_snapshot(fetched, remaining, now);
+            self.up_speed_estimator.add_snapshot(uploaded, None, now);
+        }
+        samples.left > 0 || self.peers.stats().live > 0
     }
 
     pub fn down_speed_estimator(&self) -> &SpeedEstimator {

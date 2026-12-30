@@ -8,10 +8,14 @@
 // ("Force reannounce to selected").
 // 2026-12-29: TrackerStatuses holds the list of trackers to announce to (with tiers); a running
 // TrackerComms follows it.
+// 2026-12-31: TrackerStatuses::version(), on_change().
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -71,6 +75,9 @@ pub struct TrackerStatuses {
     requests: Arc<Mutex<Requests>>,
     /// Wakes the running TrackerComms after a change of `requests`.
     changed: Arc<tokio::sync::watch::Sender<()>>,
+    version: Arc<AtomicU64>,
+    #[allow(clippy::type_complexity)]
+    listener: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// What a running TrackerComms has to do.
@@ -99,6 +106,8 @@ impl Default for TrackerStatuses {
             map: Default::default(),
             requests: Default::default(),
             changed: Arc::new(tokio::sync::watch::channel(()).0),
+            version: Default::default(),
+            listener: Default::default(),
         }
     }
 }
@@ -110,6 +119,23 @@ impl std::fmt::Debug for TrackerStatuses {
 }
 
 impl TrackerStatuses {
+    /// Goes up whenever the list or a status changes.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// Calls `f` after every change of the version. Only the first call of this has an effect.
+    pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.listener.set(Box::new(f));
+    }
+
+    fn bump(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+        if let Some(f) = self.listener.get() {
+            f();
+        }
+    }
+
     fn request(&self, f: impl FnOnce(&mut Requests)) {
         {
             let mut r = self.requests.lock();
@@ -146,6 +172,7 @@ impl TrackerStatuses {
                 }
             }
         }
+        self.bump();
         self.request(|r| {
             r.reannounce.retain(|url, _| list.urls().any(|u| u == url));
             r.list = list;
@@ -192,7 +219,10 @@ impl TrackerStatuses {
     pub fn update(&self, url: &Url, f: impl FnOnce(&mut TrackerStatus)) {
         if let Some(status) = self.map.write().get_mut(url.as_str()) {
             f(status);
+        } else {
+            return;
         }
+        self.bump();
     }
 }
 

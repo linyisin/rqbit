@@ -59,6 +59,8 @@
 //     all of their trackers, one at a time (before: only the first), and never the session's.
 //     Trackers added to a torrent that is still being checked aren't forgotten any more, and
 //     set_trackers() saves the list. The tracker stream doesn't keep its session alive.
+//   - 2026-12-31: torrents are found by info hash without looking through all of them;
+//     take_changed_torrents(), torrent_count().
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -164,17 +166,32 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
 #[derive(Default)]
 pub struct SessionDatabase {
     torrents: HashMap<TorrentId, ManagedTorrentHandle>,
+    /// qbt-rs: looking through all torrents for one took long with thousands of them.
+    by_hash: HashMap<Id20, TorrentId>,
 }
 
 impl SessionDatabase {
     fn add_torrent(&mut self, torrent: ManagedTorrentHandle, id: TorrentId) {
+        self.by_hash.insert(torrent.info_hash(), id);
         self.torrents.insert(id, torrent);
+    }
+
+    fn remove_torrent(&mut self, id: TorrentId) -> Option<ManagedTorrentHandle> {
+        let torrent = self.torrents.remove(&id)?;
+        self.by_hash.remove(&torrent.info_hash());
+        Some(torrent)
+    }
+
+    fn by_hash(&self, info_hash: &Id20) -> Option<&ManagedTorrentHandle> {
+        self.torrents.get(self.by_hash.get(info_hash)?)
     }
 }
 
 pub struct Session {
     // Core state and services
     pub(crate) db: RwLock<SessionDatabase>,
+    /// qbt-rs: see take_changed_torrents().
+    marks: crate::torrent_marks::SessionMarks,
     next_id: AtomicUsize,
     pub(crate) bitv_factory: Arc<dyn BitVFactory>,
     spawner: BlockingSpawner,
@@ -1140,6 +1157,7 @@ impl Session {
             };
 
             let session = Arc::new(Self {
+                marks: Default::default(),
                 persistence,
                 bitv_factory,
                 peer_id,
@@ -1743,6 +1761,36 @@ impl Session {
         callback(&mut self.db.read().torrents.iter().map(|(id, t)| (*id, t)))
     }
 
+    /// qbt-rs: how many torrents there are.
+    pub fn torrent_count(&self) -> usize {
+        self.db.read().torrents.len()
+    }
+
+    /// qbt-rs: the torrents that were added, or whose [`ManagedTorrent::activity`] may have
+    /// changed, since the last call, so that a program with thousands of torrents doesn't have to
+    /// look at all of them. Transferred bytes don't count: torrents with peers or web seeds have
+    /// to be looked at every time. For one caller only: each change is reported once.
+    pub fn take_changed_torrents(&self) -> Vec<ManagedTorrentHandle> {
+        self.marked(&self.marks.changed, |marks| &marks.changed)
+    }
+
+    pub(crate) fn take_transferring_torrents(&self) -> Vec<ManagedTorrentHandle> {
+        self.marked(&self.marks.transfers, |marks| &marks.transfers)
+    }
+
+    fn marked(
+        &self,
+        all: &crate::torrent_marks::MarkedTorrents,
+        mark: impl Fn(&crate::torrent_marks::TorrentMarks) -> &crate::torrent_marks::Mark,
+    ) -> Vec<ManagedTorrentHandle> {
+        let ids = all.take();
+        let db = self.db.read();
+        let torrents = ids.iter().filter_map(|id| db.torrents.get(id)).cloned();
+        torrents
+            .inspect(|t| mark(&t.shared.marks).clear())
+            .collect()
+    }
+
     /// Add a torrent to the session.
     #[inline(never)]
     pub fn add_torrent<'a>(
@@ -2002,14 +2050,11 @@ impl Session {
 
         let (managed_torrent, metadata) = {
             let mut g = self.db.write();
-            if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
-                if t.info_hash() == info_hash {
-                    Some((*eid, t.clone()))
-                } else {
-                    None
-                }
-            }) {
-                return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
+            if let Some(handle) = g.by_hash(&info_hash) {
+                return Ok(AddTorrentResponse::AlreadyManaged(
+                    handle.id(),
+                    handle.clone(),
+                ));
             }
             if let Some(existing) = g.torrents.get(&id) {
                 bail!(
@@ -2021,8 +2066,15 @@ impl Session {
             let span = debug_span!(parent: self.rs(), "torrent", id);
             let peer_opts = self.merge_peer_opts(opts.peer_opts);
             let metadata = Arc::new(metadata);
+            // qbt-rs
+            let marks = self.marks.for_torrent(id);
+            tracker_statuses.on_change({
+                let marks = marks.clone();
+                move || marks.changed.set()
+            });
             let minfo = Arc::new(ManagedTorrentShared {
                 id,
+                marks,
                 span,
                 info_hash,
                 trackers: parking_lot::RwLock::new(trackers),
@@ -2078,13 +2130,14 @@ impl Session {
             });
 
             g.add_torrent(handle.clone(), id);
+            handle.shared.marks.changed.set();
             (handle, metadata)
         };
 
         if let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.store(id, &managed_torrent).await
         {
-            self.db.write().torrents.remove(&id);
+            self.db.write().remove_torrent(id);
             return Err(e);
         }
 
@@ -2104,13 +2157,7 @@ impl Session {
     pub fn get(&self, id: TorrentIdOrHash) -> Option<ManagedTorrentHandle> {
         match id {
             TorrentIdOrHash::Id(id) => self.db.read().torrents.get(&id).cloned(),
-            TorrentIdOrHash::Hash(id) => self.db.read().torrents.iter().find_map(|(_, v)| {
-                if v.info_hash() == id {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }),
+            TorrentIdOrHash::Hash(hash) => self.db.read().by_hash(&hash).cloned(),
         }
     }
 
@@ -2120,22 +2167,14 @@ impl Session {
             TorrentIdOrHash::Hash(h) => self
                 .db
                 .read()
-                .torrents
-                .values()
-                .find_map(|v| {
-                    if v.info_hash() == h {
-                        Some(v.id())
-                    } else {
-                        None
-                    }
-                })
+                .by_hash(&h)
+                .map(|t| t.id())
                 .context("no such torrent in db")?,
         };
         let removed = self
             .db
             .write()
-            .torrents
-            .remove(&id)
+            .remove_torrent(id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
 
         if let Err(e) = removed.pause() {
@@ -2951,14 +2990,7 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
         let Some(session) = self.session.upgrade() else {
             return Default::default();
         };
-        let mt = session.with_torrents(|torrents| {
-            for (_, mt) in torrents {
-                if mt.info_hash() == self.info_hash {
-                    return Some(mt.clone());
-                }
-            }
-            None
-        });
+        let mt = session.get(TorrentIdOrHash::Hash(self.info_hash));
         let mt = match mt {
             Some(mt) => mt,
             None => {

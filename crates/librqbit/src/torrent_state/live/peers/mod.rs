@@ -47,6 +47,8 @@ pub(crate) struct PeerStates {
     /// qbt-rs: how many live peers have each piece (rarest-first picking, availability).
     /// Kept in sync on every change of a live peer's bitfield and on live state transitions.
     pub availability: crate::piece_picker::PieceAvailability,
+    /// qbt-rs: marked when a peer connects or disconnects.
+    pub marks: Arc<crate::torrent_marks::TorrentMarks>,
 }
 
 impl Drop for PeerStates {
@@ -165,6 +167,7 @@ impl PeerStates {
         let s = p.get_state();
         self.stats.dec(s);
         self.session_stats.dec(s);
+        self.marks.changed.set();
 
         Some(p)
     }
@@ -283,6 +286,7 @@ mod tests {
             stats: Default::default(),
             states: new_peer_table(),
             availability: Default::default(),
+            marks: Default::default(),
         }
     }
 
