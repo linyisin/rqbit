@@ -204,6 +204,7 @@ impl TorrentStorage for FilesystemStorage {
         };
         let of = self.opened(file_id)?;
         of.ensure_created()?;
+        let _one_writer = of.one_writer();
         #[cfg(windows)]
         return of.try_mark_sparse()?.pwrite_all(offset, buf);
         #[cfg(not(windows))]
@@ -214,18 +215,22 @@ impl TorrentStorage for FilesystemStorage {
         &self,
         file_id: usize,
         offset: u64,
-        bufs: [IoSlice<'_>; 2],
+        bufs: &[IoSlice<'_>],
     ) -> anyhow::Result<usize> {
         let _route = match self.route(file_id) {
             Route::Part(parts, _) => {
-                parts.write(file_id, offset, &bufs[0])?;
-                parts.write(file_id, offset + bufs[0].len() as u64, &bufs[1])?;
-                return Ok(bufs[0].len() + bufs[1].len());
+                let mut written = 0;
+                for buf in bufs {
+                    parts.write(file_id, offset + written as u64, buf)?;
+                    written += buf.len();
+                }
+                return Ok(written);
             }
             route => route,
         };
         let of = self.opened(file_id)?;
         of.ensure_created()?;
+        let _one_writer = of.one_writer();
         #[cfg(windows)]
         return of.try_mark_sparse()?.pwrite_all_vectored(offset, bufs);
         #[cfg(not(windows))]

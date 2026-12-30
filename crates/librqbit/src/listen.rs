@@ -1,6 +1,7 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-22: NAT-PMP port forwarding
 // (ListenerOptions::enable_natpmp_port_forwarding).
 // 2026-12-29: a TCP port used by another program is an error on Windows too (ensure_port_is_free()).
+// 2026-12-29: TCP_NODELAY.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -15,7 +16,10 @@ use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::{stream_connect::ConnectionKind, vectored_traits::AsyncReadVectored};
+use crate::{
+    stream_connect::{ConnectionKind, set_nodelay},
+    vectored_traits::AsyncReadVectored,
+};
 
 pub(crate) struct ListenResult {
     pub tcp_socket: Option<TcpListener>,
@@ -227,6 +231,7 @@ impl Accept for TcpListener {
         ),
     )> {
         let (stream, addr) = self.accept().await.context("error accepting TCP")?;
+        set_nodelay(&stream);
         let (read, write) = stream.into_split();
         Ok((addr, (read, write)))
     }

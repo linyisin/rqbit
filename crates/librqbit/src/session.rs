@@ -102,7 +102,6 @@ use crate::{
         TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing,
     },
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite, PeerStream},
-    vectored_traits::AsyncReadVectoredIntoCompat,
 };
 use anyhow::{Context, bail};
 use arc_swap::ArcSwapOption;
@@ -1381,7 +1380,7 @@ impl Session {
                     bail!("plaintext connection refused: encryption is required");
                 }
                 let reader = crate::mse::MseReader::new(reader, first.to_vec(), None);
-                (Box::new(reader.into_vectored_compat()), writer)
+                (Box::new(reader), writer)
             } else {
                 if policy == crate::mse::EncryptionPolicy::Disabled {
                     bail!("not a BitTorrent handshake (protocol encryption is disabled)");
@@ -1412,7 +1411,7 @@ impl Session {
                 let reader =
                     crate::mse::MseReader::new(reader, established.prefix, established.read_cipher);
                 let writer = crate::mse::MseWriter::new(writer, established.write_cipher);
-                (Box::new(reader.into_vectored_compat()), Box::new(writer))
+                (Box::new(reader), Box::new(writer))
             };
 
         let mut read_buf = ReadBuf::new();

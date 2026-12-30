@@ -4,7 +4,7 @@
 //
 // Each web seed runs one task. It reserves pieces through the same `PieceTracker` the peers use
 // (recorded under a pseudo address, see `web_seed::pseudo_addr`), downloads them with HTTP range
-// requests and hands the data, chunk by chunk, to the same `write_to_disk` the peers use, so
+// requests and hands the data, chunk by chunk, to the same `receive_chunk` the peers use, so
 // writing, hash checking, "have" broadcasting and finishing work exactly as for peer data.
 //
 // Limits and timings are libtorrent's defaults (settings_pack.cpp, commit 15c6ff3):
@@ -22,14 +22,15 @@ use std::{
     time::Duration,
 };
 
-use buffers::ByteBuf;
 use futures::{StreamExt, stream::FuturesUnordered};
 use librqbit_core::{constants::CHUNK_SIZE, lengths::ValidPieceIndex};
-use peer_binary_protocol::Piece;
 use tokio::sync::Semaphore;
 use tracing::{debug, debug_span, trace};
 
-use super::{AtomicPeerCounters, TorrentStateLive, TorrentStateLocked, write_to_disk};
+use super::{
+    AtomicPeerCounters, TorrentStateLive, TorrentStateLocked, inflight_writer, receive_chunk,
+    work_on_piece,
+};
 use crate::{
     Error,
     file_info::files_in_range,
@@ -266,10 +267,15 @@ impl TorrentStateLive {
         self.shared
             .spawner
             .block_in_place_with_semaphore(|| {
+                let Some(writer) = inflight_writer(self, addr, piece)? else {
+                    debug!(%piece, "the piece was stolen, ignoring");
+                    return Ok(());
+                };
                 for chunk in self.lengths.iter_chunk_infos(piece) {
                     let bytes = &data[chunk.offset as usize..][..chunk.size as usize];
-                    let message = Piece::<ByteBuf<'_>>::from_data(piece.get(), chunk.offset, bytes);
-                    write_to_disk(self, addr, counters, &message, &chunk)?;
+                    if receive_chunk(self, &writer, &chunk, [bytes, &[]])? > 0 {
+                        work_on_piece(self, addr, counters, piece, &writer)?;
+                    }
                 }
                 Ok::<_, anyhow::Error>(())
             })

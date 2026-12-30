@@ -1,16 +1,78 @@
-use std::{io::IoSliceMut, time::Duration};
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-30: a block that trickles in is
+// read in larger parts (Pace). 2026-12-31: read_message_or_chunk() reads chunks into the buffers they
+// are kept in.
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
+use std::{
+    io::IoSliceMut,
+    time::{Duration, Instant},
+};
 
 use crate::{Error, Result};
 use crate::{
-    peer_connection::with_timeout, type_aliases::BoxAsyncReadVectored,
+    peer_connection::with_timeout, piece_writer::Chunk, type_aliases::BoxAsyncReadVectored,
     vectored_traits::AsyncReadVectoredExt,
 };
 use futures::TryFutureExt;
+use librqbit_core::constants::CHUNK_SIZE;
 use peer_binary_protocol::{Handshake, Message, MessageDeserializeError};
 use tokio::io::AsyncReadExt;
 
 // This should be greater than MAX_MSG_LEN
 const BUFLEN: usize = 0x8000; // 32kb
+
+/// qbt-rs: where a message has its type, and the type of blocks ("piece").
+const MSGID_OFFSET: usize = 4;
+const MSGID_PIECE: u8 = 7;
+/// ... and what comes before its data: length, type, piece index, begin.
+const CHUNK_HEADER: usize = 13;
+
+/// qbt-rs: how much of what follows a chunk is read together with it.
+const AFTER_CHUNK: usize = 512;
+
+/// qbt-rs: see `ReadBuf::read_message_or_chunk`.
+pub enum Received<'a> {
+    Message(Message<'a>),
+    Chunk(Chunk),
+}
+
+/// qbt-rs: reads in larger parts when a lot of data comes in small ones. A fast, but not local peer's
+/// packets arrive one by one; waking up for each of them took most of the CPU time of a download.
+///
+/// Only for the data of blocks: nobody waits for the first half of one.
+#[derive(Default)]
+struct Pace {
+    last_read: Option<Instant>,
+    /// Small reads in a row.
+    small_reads: usize,
+}
+
+impl Pace {
+    /// Reads of less than this at shorter intervals than `PAUSE` are small ones.
+    const SMALL: usize = 8 * 1024;
+    const PAUSE: Duration = Duration::from_millis(1);
+    /// More than arrives during a pause, at up to 1 Gbit/s.
+    const LOW_WATER: usize = 256 * 1024;
+    /// One or two happen at any speed: what is left of a block after a full buffer.
+    const IN_A_ROW: usize = 4;
+
+    fn on_read(&mut self, size: usize, now: Instant) {
+        let is_soon = self
+            .last_read
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::PAUSE);
+        self.last_read = Some(now);
+        self.small_reads = if is_soon && size < Self::SMALL {
+            self.small_reads + 1
+        } else {
+            0
+        };
+    }
+
+    /// Whether to pause before the next read.
+    fn is_trickling(&self) -> bool {
+        self.small_reads >= Self::IN_A_ROW
+    }
+}
 
 /// A ringbuffer for reading bittorrent messages from socket.
 /// Messages may thus span 2 slices (notably, Piece message and UtMetadata messages), which is reflected in their contents.
@@ -18,6 +80,7 @@ pub struct ReadBuf {
     buf: Box<[u8; BUFLEN]>,
     start: usize,
     len: usize,
+    pace: Pace,
 }
 
 /// Advance by N bytes. A macro so that existing field-level
@@ -44,7 +107,13 @@ impl ReadBuf {
             buf: Box::new([0u8; BUFLEN]),
             start: 0,
             len: 0,
+            pace: Pace::default(),
         }
+    }
+
+    /// qbt-rs: what is in the buffer starts with a part of a block.
+    fn starts_with_block(&self) -> bool {
+        self.len > MSGID_OFFSET && self.buf[(self.start + MSGID_OFFSET) % BUFLEN] == MSGID_PIECE
     }
 
     // Read the BT handshake.
@@ -151,12 +220,91 @@ impl ReadBuf {
         ]
     }
 
-    /// Read a message into the buffer, try to deserialize it and call the callback on it.
+    #[cfg(test)]
     pub async fn read_message(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
     ) -> Result<Message<'_>> {
+        match self
+            .read_message_or_chunk(conn, timeout, |_, _, _| None)
+            .await?
+        {
+            Received::Message(message) => Ok(message),
+            Received::Chunk(_) => unreachable!(),
+        }
+    }
+
+    /// qbt-rs: the piece index, the begin and the length of the chunk that is arriving, if its header
+    /// is there.
+    fn chunk_header(&self) -> Option<(u32, u32, u32)> {
+        if self.len < CHUNK_HEADER || !self.starts_with_block() {
+            return None;
+        }
+        let number = |at: usize| {
+            u32::from_be_bytes(std::array::from_fn(|i| {
+                self.buf[(self.start + at + i) % BUFLEN]
+            }))
+        };
+        let length = number(0).checked_sub(9)?;
+        (1..=CHUNK_SIZE)
+            .contains(&length)
+            .then(|| (number(5), number(9), length))
+    }
+
+    /// qbt-rs: reads the rest of the chunk at the start of the buffer.
+    async fn read_chunk(
+        &mut self,
+        conn: &mut BoxAsyncReadVectored,
+        timeout: Duration,
+        mut chunk: Chunk,
+    ) -> Result<Chunk> {
+        self.advance(CHUNK_HEADER);
+        let data = chunk.data_mut();
+        let (first, second) = as_slices!(self);
+        let mut filled = first.len() + second.len();
+        data[..first.len()].copy_from_slice(first);
+        data[first.len()..filled].copy_from_slice(second);
+        self.start = 0;
+        self.len = 0;
+        while filled < data.len() {
+            self.pause_if_trickling(conn).await;
+            let left = data.len() - filled;
+            let mut slices = [
+                IoSliceMut::new(&mut data[filled..]),
+                IoSliceMut::new(&mut self.buf[..AFTER_CHUNK]),
+            ];
+            let read = conn.read_vectored(&mut slices).map_err(Error::Write);
+            let size = with_timeout("reading", timeout, read).await?;
+            if size == 0 {
+                return Err(Error::PeerDisconnected);
+            }
+            self.pace.on_read(size, Instant::now());
+            filled += size.min(left);
+            self.len = size.saturating_sub(left);
+        }
+        Ok(chunk)
+    }
+
+    async fn pause_if_trickling(&self, conn: &mut BoxAsyncReadVectored) {
+        if self.pace.is_trickling() {
+            conn.set_low_water(Pace::LOW_WATER);
+            tokio::time::sleep(Pace::PAUSE).await;
+            conn.set_low_water(1);
+        }
+    }
+
+    /// Read a message into the buffer, try to deserialize it and call the callback on it.
+    ///
+    /// qbt-rs: when a chunk (Message::Piece) is arriving, `chunk_to_receive` is called with its piece
+    /// index, begin and length. If it returns a buffer, the data is read into that, without going
+    /// through this one.
+    pub async fn read_message_or_chunk(
+        &mut self,
+        conn: &mut BoxAsyncReadVectored,
+        timeout: Duration,
+        chunk_to_receive: impl Fn(u32, u32, u32) -> Option<Chunk>,
+    ) -> Result<Received<'_>> {
         loop {
             let err = {
                 // A workaround for borrow-checker not understanding early returns.
@@ -177,7 +325,7 @@ impl ReadBuf {
                 match Message::deserialize(first, second) {
                     Ok((msg, size)) => {
                         advance!(this, size);
-                        return Ok(msg);
+                        return Ok(Received::Message(msg));
                     }
                     Err(e) => e,
                 }
@@ -185,12 +333,21 @@ impl ReadBuf {
 
             match err {
                 MessageDeserializeError::NotEnoughData(mut need_additional_bytes, ..) => {
+                    if let Some((index, begin, length)) = self.chunk_header()
+                        && let Some(chunk) = chunk_to_receive(index, begin, length)
+                    {
+                        let chunk = self.read_chunk(conn, timeout, chunk).await?;
+                        return Ok(Received::Chunk(chunk));
+                    }
                     while need_additional_bytes > 0 {
                         if self.is_full() {
                             return Err(Error::ReadBufFull {
                                 #[allow(clippy::cast_possible_truncation)]
                                 need_additional_bytes: need_additional_bytes as u16,
                             });
+                        }
+                        if self.starts_with_block() {
+                            self.pause_if_trickling(conn).await;
                         }
                         let size = with_timeout(
                             "reading",
@@ -203,6 +360,7 @@ impl ReadBuf {
                             return Err(Error::PeerDisconnected);
                         }
                         self.len += size;
+                        self.pace.on_read(size, Instant::now());
                         need_additional_bytes = need_additional_bytes.saturating_sub(size)
                     }
                 }
@@ -218,7 +376,7 @@ impl ReadBuf {
 
 #[cfg(test)]
 mod tests {
-    use librqbit_core::constants::CHUNK_SIZE;
+    use librqbit_core::{constants::CHUNK_SIZE, lengths::Lengths};
     use peer_binary_protocol::{
         Handshake, MAX_MSG_LEN, Message, Piece,
         extended::{
@@ -226,15 +384,133 @@ mod tests {
             ut_metadata::{UtMetadata, UtMetadataData},
         },
     };
-    use std::{net::Ipv4Addr, task::Poll, time::Duration};
+    use std::{
+        net::Ipv4Addr,
+        task::Poll,
+        time::{Duration, Instant},
+    };
     use tokio::io::{AsyncRead, AsyncWriteExt};
 
     use crate::{
-        tests::test_util::setup_test_logging, type_aliases::BoxAsyncReadVectored,
-        vectored_traits::AsyncReadVectored,
+        piece_writer::Chunk, tests::test_util::setup_test_logging,
+        type_aliases::BoxAsyncReadVectored, vectored_traits::AsyncReadVectored,
     };
 
-    use super::{BUFLEN, ReadBuf};
+    use super::{BUFLEN, Pace, ReadBuf, Received};
+
+    #[test]
+    fn test_pauses_only_if_a_lot_comes_in_small_parts() {
+        let trickling = |reads: &[(u64, usize)]| {
+            let mut now = Instant::now();
+            let mut pace = Pace::default();
+            for (after_us, size) in reads {
+                now += Duration::from_micros(*after_us);
+                pace.on_read(*size, now);
+            }
+            pace.is_trickling()
+        };
+        assert!(trickling(&[(20, 1448); 5]));
+        assert!(!trickling(&[(20, 1448); 4]));
+        assert!(!trickling(&[(2000, 1448); 50]), "slow peer");
+        assert!(!trickling(&[(20, 16384); 50]), "large parts");
+        assert!(!trickling(&[(20, 16384), (20, 13), (20, 16384), (20, 13)]));
+        // It starts over after the pause.
+        assert!(!trickling(&[
+            (20, 1448),
+            (20, 1448),
+            (20, 1448),
+            (20, 1448),
+            (1500, 32768)
+        ]));
+    }
+
+    /// Sends 20 chunks and other messages in parts of `part` bytes. Every chunk that `is_wanted` is
+    /// received into its own buffer; all messages arrive in order, and with the right data.
+    async fn check_chunks(part: usize, is_wanted: impl Fn(u32) -> bool) {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lengths = Lengths::new(1 << 24, 1 << 20).unwrap();
+        let piece = lengths.validate_piece_index(3).unwrap();
+        let chunks: Vec<_> = lengths.iter_chunk_infos(piece).take(20).collect();
+        let data = |chunk: u32| -> Vec<u8> {
+            (0..CHUNK_SIZE)
+                .map(|i| ((i + chunk * 7) % 251) as u8)
+                .collect()
+        };
+        let mut sent = Vec::new();
+        let mut buf = vec![0u8; MAX_MSG_LEN];
+        for chunk in &chunks {
+            let data = data(chunk.chunk_index);
+            for message in [
+                Message::Have(chunk.chunk_index),
+                Message::Piece(Piece::from_data(3, chunk.offset, &data)),
+                Message::KeepAlive,
+            ] {
+                let len = message.serialize(&mut buf, &Default::default).unwrap();
+                sent.extend_from_slice(&buf[..len]);
+            }
+        }
+        tokio::spawn(async move {
+            let mut w = tokio::net::TcpStream::connect(addr).await.unwrap();
+            w.set_nodelay(true).unwrap();
+            for part in sent.chunks(part) {
+                w.write_all(part).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let mut conn: BoxAsyncReadVectored =
+            Box::new(listener.accept().await.unwrap().0.into_split().0);
+        let mut buf = ReadBuf::new();
+        for chunk in &chunks {
+            let (mut seen_have, mut seen_chunk) = (false, false);
+            loop {
+                let received = buf
+                    .read_message_or_chunk(
+                        &mut conn,
+                        Duration::from_secs(5),
+                        |piece, begin, len| {
+                            assert_eq!((piece, begin, len), (3, chunk.offset, chunk.size));
+                            is_wanted(chunk.chunk_index)
+                                .then(|| Chunk::new(*chunk))
+                                .flatten()
+                        },
+                    )
+                    .await;
+                match received.unwrap() {
+                    Received::Message(Message::Have(i)) => {
+                        assert_eq!((i, seen_chunk), (chunk.chunk_index, false));
+                        seen_have = true;
+                    }
+                    Received::Message(Message::Piece(piece)) => {
+                        assert_eq!((piece.index, piece.begin), (3, chunk.offset));
+                        let (first, second) = piece.data();
+                        assert!([first, second].concat() == data(chunk.chunk_index));
+                        seen_chunk = true;
+                    }
+                    Received::Chunk(mut received) => {
+                        assert!(is_wanted(chunk.chunk_index));
+                        assert_eq!(received.info, *chunk);
+                        assert!(received.data_mut() == data(chunk.chunk_index));
+                        seen_chunk = true;
+                    }
+                    Received::Message(Message::KeepAlive) => break,
+                    Received::Message(other) => panic!("{other:?}"),
+                }
+            }
+            assert!(seen_have && seen_chunk);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chunks_arrive_in_any_parts() {
+        for part in [700, 1448, 5000, 16 * 1024, 40_000, usize::MAX] {
+            check_chunks(part, |_| true).await;
+            check_chunks(part, |_| false).await;
+            check_chunks(part, |i| i % 3 == 0).await;
+        }
+    }
 
     #[test]
     fn test_ringbuf_ranges() {

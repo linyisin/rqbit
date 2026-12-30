@@ -1,13 +1,16 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17:
 //   - test_acquire_follows_file_priorities (test only).
-//   - 2026-11-22: mark_chunk_downloaded() takes a validated ChunkInfo.
 //   - 2026-11-22: AcquireRequest::picking selects queued pieces rarest-first or sequentially
 //     (crate::piece_picker); without it the upstream file order is used.
 //   - 2026-11-22: release_piece_owned_by() (a peer rejected a request, Fast extension).
 //   - 2026-12-28: pieces whose hash is being checked are kept in `hashing`, and into_chunks()
 //     requeues them too, so pausing during a hash check doesn't lose the piece (upstream #773).
 //   - 2026-12-29: a piece whose hash is being checked is not handed out again.
-//   - 2026-12-29: every in-flight piece has a PieceWriter.
+//   - 2026-12-29: every in-flight piece has a PieceWriter, which also knows the received chunks. A
+//     piece that is stolen starts over with a new one.
+//   - 2026-12-31: a piece is only stolen if its peer would really take much longer, going by what it
+//     has sent of it (is_worth_stealing). Short pauses were enough before: libtorrent peers with an
+//     upload limit send twice a second, so fast ones took each other's pieces over and over.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 //! Coordinates piece download state by wrapping ChunkTracker with inflight piece tracking.
@@ -27,13 +30,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
-use parking_lot::Mutex;
+use librqbit_core::lengths::ValidPieceIndex;
 
 use crate::{
-    chunk_tracker::{ChunkMarkingResult, ChunkTracker},
+    chunk_tracker::ChunkTracker,
     file_info::FileInfo,
-    piece_writer::PieceWriter,
+    piece_writer::SharedPieceWriter,
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
 
@@ -42,8 +44,8 @@ use crate::{
 pub struct InflightPiece {
     pub peer: PeerHandle,
     pub started: Instant,
-    /// qbt-rs: what was received of the piece. Goes away with the piece.
-    pub writer: Arc<Mutex<PieceWriter>>,
+    /// qbt-rs: what was received of the piece from this peer.
+    pub writer: Arc<SharedPieceWriter>,
 }
 
 /// Result of attempting to acquire a piece.
@@ -84,6 +86,37 @@ where
     /// qbt-rs: how to choose among the queued pieces (rarest first / sequential, piece
     /// priorities). `None` keeps the upstream order: file order, first and last piece first.
     pub picking: Option<crate::piece_picker::PickOptions<'a>>,
+}
+
+/// qbt-rs: how far the download of an in-flight piece is.
+#[derive(Debug, Clone, Copy)]
+struct Progress {
+    elapsed: Duration,
+    /// Chunks.
+    received: u32,
+    total: u32,
+}
+
+impl Progress {
+    /// How long the rest will take if it goes on like this.
+    fn time_left(&self) -> Duration {
+        let left = self.total.saturating_sub(self.received);
+        match self.received {
+            0 => Duration::MAX,
+            n => self.elapsed.mul_f64(f64::from(left) / f64::from(n)),
+        }
+    }
+}
+
+/// qbt-rs: whether to take a piece from a peer that is `threshold` times slower than one that
+/// takes `my_avg` for a piece. What was received of it is thrown away.
+fn is_worth_stealing(progress: &Progress, my_avg: Duration, threshold: f64) -> bool {
+    // Peers with an upload limit send twice a second (libtorrent). If there is something else to
+    // download (the higher threshold), there is even more time to wait for a peer.
+    let patience = if threshold >= 10.0 { 2000 } else { 500 };
+    let much_longer = my_avg.mul_f64(threshold);
+    progress.elapsed >= much_longer.max(Duration::from_millis(patience))
+        && progress.time_left() >= much_longer
 }
 
 /// Coordinates piece download state.
@@ -127,7 +160,11 @@ impl PieceTracker {
         // Requeue all in-flight pieces so they'll be re-downloaded on resume
         // qbt-rs: so are the pieces whose hash is still being checked; that result arrives after
         // the pause and is dropped (upstream #773).
-        for piece in self.inflight.into_keys().chain(self.hashing) {
+        for (piece, info) in self.inflight {
+            info.writer.abandon();
+            self.chunks.mark_piece_broken_if_not_have(piece);
+        }
+        for piece in self.hashing {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
@@ -231,7 +268,7 @@ impl PieceTracker {
         S: Fn(ValidPieceIndex) -> bool,
     {
         let my_avg = req.peer_avg_time?;
-        let min_elapsed = Duration::from_secs_f64(my_avg.as_secs_f64() * threshold);
+        let lengths = *self.chunks.get_lengths();
 
         // Find the slowest piece from another peer that exceeds threshold
         // and that the stealing peer actually has (can download)
@@ -240,9 +277,16 @@ impl PieceTracker {
             .iter()
             .filter(|(_, info)| info.peer != req.peer)
             .filter(|(p, _)| (req.peer_has_piece)(**p))
-            .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
-            .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
-            .max_by_key(|(_, _, elapsed)| *elapsed)?;
+            .map(|(p, info)| {
+                let progress = Progress {
+                    elapsed: info.started.elapsed(),
+                    received: info.writer.received_chunks(),
+                    total: lengths.chunks_per_piece(*p),
+                };
+                (*p, info.peer, progress)
+            })
+            .filter(|(_, _, progress)| is_worth_stealing(progress, my_avg, threshold))
+            .max_by_key(|(_, _, progress)| (progress.time_left(), progress.elapsed))?;
 
         // Check can_steal (e.g., per_piece_lock)
         if !(req.can_steal)(piece) {
@@ -253,6 +297,9 @@ impl PieceTracker {
         let info = self.inflight.get_mut(&piece)?;
         info.peer = req.peer;
         info.started = Instant::now();
+        // qbt-rs: the new peer is asked for the whole piece, and only its data counts: what the
+        // old one sent wasn't checked.
+        std::mem::take(&mut info.writer).abandon();
 
         Some(AcquireResult::Stolen {
             piece,
@@ -264,10 +311,20 @@ impl PieceTracker {
 
     /// Remove piece from inflight tracking (e.g., after all chunks received).
     ///
+    /// qbt-rs: only if `writer` is the one that has the chunks: the piece may have been given to
+    /// another peer meanwhile.
+    ///
     /// Returns download duration if piece was in-flight.
     /// Note: Does NOT mark the piece as downloaded - caller should do hash check
     /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
-    pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
+    pub fn take_inflight(
+        &mut self,
+        piece: ValidPieceIndex,
+        writer: &Arc<SharedPieceWriter>,
+    ) -> Option<Duration> {
+        if !Arc::ptr_eq(&self.inflight.get(&piece)?.writer, writer) {
+            return None;
+        }
         let inflight = self.inflight.remove(&piece)?;
         self.hashing.insert(piece);
         Some(inflight.started.elapsed())
@@ -285,6 +342,13 @@ impl PieceTracker {
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
+    /// qbt-rs: requeues a piece whose chunks were all received, but couldn't be checked.
+    pub fn requeue_if_hashing(&mut self, piece: ValidPieceIndex) {
+        if self.hashing.contains(&piece) {
+            self.mark_piece_hash_failed(piece);
+        }
+    }
+
     /// Release all pieces owned by a peer (on peer death).
     ///
     /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
@@ -300,7 +364,9 @@ impl PieceTracker {
 
         let count = pieces_to_release.len();
         for piece in pieces_to_release {
-            self.inflight.remove(&piece);
+            if let Some(info) = self.inflight.remove(&piece) {
+                info.writer.abandon();
+            }
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         count
@@ -311,7 +377,9 @@ impl PieceTracker {
         if self.inflight.get(&piece).is_none_or(|i| i.peer != peer) {
             return false;
         }
-        self.inflight.remove(&piece);
+        if let Some(info) = self.inflight.remove(&piece) {
+            info.writer.abandon();
+        }
         self.chunks.mark_piece_broken_if_not_have(piece);
         true
     }
@@ -336,11 +404,6 @@ impl PieceTracker {
     }
 
     // === PASS-THROUGH METHODS ===
-
-    /// Mark a chunk as downloaded. Returns the result indicating if the piece is complete.
-    pub fn mark_chunk_downloaded(&mut self, chunk_info: &ChunkInfo) -> Option<ChunkMarkingResult> {
-        self.chunks.mark_chunk_downloaded(chunk_info)
-    }
 
     /// Update which files are selected for download.
     pub fn update_only_files(
@@ -374,6 +437,11 @@ mod tests {
     use crate::{bitv::BitV as BitVTrait, type_aliases::BF};
     use librqbit_core::lengths::Lengths;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn take_inflight(tracker: &mut PieceTracker, piece: ValidPieceIndex) -> Option<Duration> {
+        let writer = tracker.get_inflight(piece)?.writer.clone();
+        tracker.take_inflight(piece, &writer)
+    }
 
     fn peer(id: u8) -> PeerHandle {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, id)), 6881)
@@ -494,7 +562,7 @@ mod tests {
             })
         };
         assert!(matches!(acquire(&mut tracker), AcquireResult::Reserved(_)));
-        tracker.take_inflight(only.unwrap());
+        take_inflight(&mut tracker, only.unwrap());
         assert!(matches!(
             acquire(&mut tracker),
             AcquireResult::NoneAvailable
@@ -621,7 +689,7 @@ mod tests {
         };
 
         // Complete the piece (take_inflight + hash check + mark_piece_hash_ok)
-        let duration = tracker.take_inflight(piece);
+        let duration = take_inflight(&mut tracker, piece);
         assert!(duration.is_some());
         assert!(!tracker.is_inflight(piece));
         // Simulate successful hash check
@@ -657,7 +725,7 @@ mod tests {
         assert!(tracker.is_inflight(piece));
 
         // Fail the piece (take_inflight + hash check fails + mark_piece_hash_failed)
-        let duration = tracker.take_inflight(piece);
+        let duration = take_inflight(&mut tracker, piece);
         assert!(duration.is_some());
         // Simulate failed hash check
         tracker.mark_piece_hash_failed(piece);
@@ -834,7 +902,7 @@ mod tests {
             AcquireResult::Reserved(p) => p,
             r => panic!("expected a reserved piece, got {r:?}"),
         };
-        assert!(tracker.take_inflight(piece).is_some());
+        assert!(take_inflight(&mut tracker, piece).is_some());
 
         // Paused while the hash is being checked; that result is dropped.
         let mut tracker = PieceTracker::new(tracker.into_chunks());
@@ -845,7 +913,7 @@ mod tests {
         }
 
         // A hash result that does arrive takes the piece out of `hashing`.
-        assert!(tracker.take_inflight(piece).is_some());
+        assert!(take_inflight(&mut tracker, piece).is_some());
         tracker.mark_piece_hash_ok(piece);
         assert!(tracker.hashing.is_empty());
         let chunks = tracker.into_chunks();
@@ -929,8 +997,32 @@ mod tests {
             .unwrap();
 
         // Try to take a piece that's not in-flight
-        let result = tracker.take_inflight(piece);
+        let result = take_inflight(&mut tracker, piece);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_is_worth_stealing() {
+        let worth = |elapsed_ms, received, my_avg_ms, threshold| {
+            let progress = Progress {
+                elapsed: Duration::from_millis(elapsed_ms),
+                received,
+                total: 64,
+            };
+            is_worth_stealing(&progress, Duration::from_millis(my_avg_ms), threshold)
+        };
+        // Nothing arrives.
+        assert!(worth(60_000, 0, 1000, 10.0));
+        assert!(!worth(9_000, 0, 1000, 10.0));
+        assert!(worth(9_000, 0, 1000, 3.0));
+        // Slowly, but steadily: 64 s for the piece.
+        assert!(worth(20_000, 20, 1000, 10.0));
+        assert!(!worth(20_000, 20, 5000, 10.0), "not that much slower");
+        assert!(!worth(60_000, 60, 1000, 10.0), "almost there");
+        // Fast peers that pause between batches.
+        assert!(!worth(499, 0, 2, 3.0));
+        assert!(!worth(1999, 0, 2, 10.0));
+        assert!(!worth(3000, 64, 2, 10.0));
     }
 
     #[test]
@@ -984,11 +1076,13 @@ mod tests {
             _ => panic!("Expected Reserved"),
         };
 
-        // Sleep briefly so pieces become stealable
-        std::thread::sleep(Duration::from_millis(5));
+        // Let time pass so pieces become stealable
+        for info in tracker.inflight.values_mut() {
+            info.started -= Duration::from_secs(1);
+        }
 
         // Peer B tries to acquire with:
-        // - Very short avg_time (1ms) so 3x threshold = 3ms < 5ms elapsed
+        // - Very short avg_time (1ms), so 1 s is more than 3x of that, and than our patience
         // - peer_has_piece returns true ONLY for piece 4, NOT piece 0
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer_b,

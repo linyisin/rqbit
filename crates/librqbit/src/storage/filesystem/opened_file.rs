@@ -4,7 +4,8 @@
 // 2026-12-29: a file can be pending (new_pending(), ensure_created()): it isn't created until
 // something is written to it, so files the user didn't select are never created. A write that
 // was cut short (disk full) is completed or reported, instead of failing the piece's hash check.
-// 2026-12-29: OurFileExt::will_read().
+// 2026-12-29: OurFileExt::will_read(), OpenedFile::one_writer().
+// 2026-12-31: pwrite_all_vectored() takes any number of buffers.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -15,12 +16,12 @@ use std::{
 };
 
 use anyhow::Context;
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::Error;
 
 pub trait OurFileExt {
-    fn pwrite_all_vectored(&self, offset: u64, bufs: [IoSlice<'_>; 2]) -> anyhow::Result<usize>;
+    fn pwrite_all_vectored(&self, offset: u64, bufs: &[IoSlice<'_>]) -> anyhow::Result<usize>;
     fn pread_exact(&self, offset: u64, buf: &mut [u8]) -> anyhow::Result<()>;
     fn pwrite_all(&self, offset: u64, buf: &[u8]) -> anyhow::Result<()>;
     /// qbt-rs: asks the system to load a part of the file into its cache, without waiting.
@@ -59,63 +60,42 @@ impl OurFileExt for File {
     fn will_read(&self, _offset: u64, _len: u64) {}
 
     #[cfg(unix)]
-    fn pwrite_all_vectored(&self, offset: u64, bufs: [IoSlice<'_>; 2]) -> anyhow::Result<usize> {
-        // off_t is 32 bits on 32-bit Android (and on 32-bit Linux built without
-        // _FILE_OFFSET_BITS=64), so pwritev cannot address anything past 2 GiB there.
-        // pwrite_all goes through pwrite64 and takes the u64 as is, so past that point
-        // write the two buffers one after the other instead.
-        match nix::libc::off_t::try_from(offset) {
-            Ok(off) => {
-                let written =
-                    nix::sys::uio::pwritev(self, &bufs, off).context("error calling pwritev")?;
-                // qbt-rs: pwritev may write only a part, e.g. when the disk gets full. Write the
-                // rest, which also reports why it was cut short.
-                let [a, b] = &bufs;
-                let rest = [
-                    &a[written.min(a.len())..],
-                    &b[written.saturating_sub(a.len())..],
-                ];
-                let mut offset = offset + written as u64;
-                for buf in rest {
-                    if !buf.is_empty() {
-                        self.pwrite_all(offset, buf)?;
-                        offset += buf.len() as u64;
-                    }
+    fn pwrite_all_vectored(&self, offset: u64, bufs: &[IoSlice<'_>]) -> anyhow::Result<usize> {
+        // The system takes no more at once (IOV_MAX).
+        const MAX_BUFS: usize = 1024;
+        let mut total = 0;
+        for bufs in bufs.chunks(MAX_BUFS) {
+            let offset = offset + total as u64;
+            // off_t is 32 bits on 32-bit Android (and on 32-bit Linux built without
+            // _FILE_OFFSET_BITS=64), so pwritev cannot address anything past 2 GiB there.
+            // pwrite_all goes through pwrite64 and takes the u64 as is, so past that point
+            // write the buffers one after the other instead.
+            let written = match nix::libc::off_t::try_from(offset) {
+                Ok(off) => {
+                    nix::sys::uio::pwritev(self, bufs, off).context("error calling pwritev")?
                 }
-                Ok(a.len() + b.len())
-            }
-            Err(_) => pwrite_all_unvectored(self, offset, bufs),
+                Err(_) => 0,
+            };
+            // qbt-rs: pwritev may write only a part, e.g. when the disk gets full. Write the
+            // rest, which also reports why it was cut short.
+            total += pwrite_all_unvectored(self, offset, bufs, written)?;
         }
+        Ok(total)
     }
 
     #[cfg(not(unix))]
-    fn pwrite_all_vectored(&self, offset: u64, bufs: [IoSlice<'_>; 2]) -> anyhow::Result<usize> {
-        match (bufs[0].len(), bufs[1].len()) {
-            (len, 0) if len > 0 => {
-                self.pwrite_all(offset, &bufs[0])?;
-                Ok(len)
-            }
-            (0, len) if len > 0 => {
-                self.pwrite_all(offset, &bufs[1])?;
-                Ok(len)
-            }
-            (0, 0) => Ok(0),
-            (l0, l1) => {
-                // concatenate the buffers in memory so that we issue one write call instead of 2
-                // assumes the message is <= CHUNK_SIZE
-                use librqbit_core::constants::CHUNK_SIZE;
-                let mut buf = [0u8; CHUNK_SIZE as usize];
-
-                buf.get_mut(..l0)
-                    .context("buf too small")?
-                    .copy_from_slice(&bufs[0]);
-                buf.get_mut(l0..l0 + l1)
-                    .context("buf too small")?
-                    .copy_from_slice(&bufs[1]);
-                self.pwrite_all(offset, &buf[..l0 + l1])?;
-                Ok(l0 + l1)
-            }
+    fn pwrite_all_vectored(&self, offset: u64, bufs: &[IoSlice<'_>]) -> anyhow::Result<usize> {
+        if let [buf] = bufs {
+            self.pwrite_all(offset, buf)?;
+            return Ok(buf.len());
         }
+        // concatenate the buffers in memory so that we issue one write call
+        let mut all = Vec::with_capacity(bufs.iter().map(|b| b.len()).sum());
+        for buf in bufs {
+            all.extend_from_slice(buf);
+        }
+        self.pwrite_all(offset, &all)?;
+        Ok(all.len())
     }
 
     #[cfg(unix)]
@@ -173,18 +153,24 @@ impl OurFileExt for File {
 }
 
 /// What pwrite_all_vectored() falls back to when the offset does not fit the platform's
-/// pwritev: the same bytes, in two plain positional writes.
+/// pwritev, or if that wrote only the first `written` bytes: plain positional writes. Returns the
+/// length of all buffers.
 #[cfg(unix)]
 fn pwrite_all_unvectored(
     file: &File,
-    mut offset: u64,
-    bufs: [IoSlice<'_>; 2],
+    offset: u64,
+    bufs: &[IoSlice<'_>],
+    written: usize,
 ) -> anyhow::Result<usize> {
-    for buf in &bufs {
-        file.pwrite_all(offset, buf)?;
-        offset += buf.len() as u64;
+    let mut start = 0;
+    for buf in bufs {
+        let done = written.saturating_sub(start).min(buf.len());
+        if done < buf.len() {
+            file.pwrite_all(offset + (start + done) as u64, &buf[done..])?;
+        }
+        start += buf.len();
     }
-    Ok(bufs[0].len() + bufs[1].len())
+    Ok(start)
 }
 
 #[derive(Default, Debug)]
@@ -214,6 +200,7 @@ impl DerefMut for OpenedFileLocked {
 #[derive(Debug)]
 pub(crate) struct OpenedFile {
     file: RwLock<OpenedFileLocked>,
+    writing: Mutex<()>,
 }
 
 impl OpenedFile {
@@ -226,6 +213,7 @@ impl OpenedFile {
                 #[cfg(windows)]
                 tried_marking_sparse: false,
             }),
+            writing: Mutex::new(()),
         }
     }
 
@@ -239,6 +227,7 @@ impl OpenedFile {
                 #[cfg(windows)]
                 tried_marking_sparse: false,
             }),
+            writing: Mutex::new(()),
         }
     }
 
@@ -283,7 +272,15 @@ impl OpenedFile {
     pub fn new_dummy() -> Self {
         Self {
             file: RwLock::new(Default::default()),
+            writing: Mutex::new(()),
         }
+    }
+
+    /// qbt-rs: to be held while writing. The system lets only one thread write to a file at a time
+    /// anyway, but on Linux the others wait for that by spinning (inode lock): with 3 peers, that
+    /// took half of the CPU time of a download.
+    pub fn one_writer(&self) -> MutexGuard<'_, ()> {
+        self.writing.lock()
     }
 
     /// qbt-rs: where the file is on disk (or will be, if it's pending); None for a dummy
@@ -331,6 +328,7 @@ impl OpenedFile {
         let f = std::mem::take(&mut *self.file.write());
         Ok(Self {
             file: RwLock::new(f),
+            writing: Mutex::new(()),
         })
     }
 
@@ -374,7 +372,6 @@ mod tests {
     use std::io::{IoSlice, Read};
 
     use librqbit_core::constants::CHUNK_SIZE;
-    use peer_binary_protocol::DoubleBufHelper;
     use tempfile::TempDir;
 
     use crate::storage::filesystem::opened_file::OurFileExt;
@@ -384,7 +381,7 @@ mod tests {
     fn check_pwrite_all_vectored(
         name: &str,
         offset: u64,
-        write: impl Fn(&std::fs::File, u64, [IoSlice<'_>; 2]) -> anyhow::Result<usize>,
+        write: impl Fn(&std::fs::File, u64, &[IoSlice<'_>]) -> anyhow::Result<usize>,
     ) {
         use std::io::Seek;
 
@@ -393,16 +390,16 @@ mod tests {
         for bufsize in [10000usize, CHUNK_SIZE as usize] {
             let mut buf = vec![0u8; bufsize];
             rand::fill(&mut buf[..]);
-            for split_point in [0, bufsize / 2, bufsize] {
-                let path = td.path().join(format!("file_{bufsize}_{split_point}"));
+            for parts in [1, 2, 7, bufsize] {
+                let path = td.path().join(format!("file_{bufsize}_{parts}"));
                 let file = std::fs::OpenOptions::new()
                     .create_new(true)
                     .write(true)
                     .open(&path)
                     .unwrap();
-                let (first, second) = buf.split_at(split_point);
-                let bufs = DoubleBufHelper::new(first, second).as_ioslices(bufsize);
-                assert_eq!(write(&file, offset, bufs).unwrap(), bufsize, "{path:?}");
+                let mut bufs = vec![IoSlice::new(&[])];
+                bufs.extend(buf.chunks(bufsize.div_ceil(parts)).map(IoSlice::new));
+                assert_eq!(write(&file, offset, &bufs).unwrap(), bufsize, "{path:?}");
 
                 let mut file = std::fs::File::open(&path).unwrap();
                 assert_eq!(
@@ -451,7 +448,25 @@ mod tests {
         check_pwrite_all_vectored(
             "test_pwrite_all_unvectored_past_2gib",
             (1u64 << 31) + 12345,
-            super::pwrite_all_unvectored,
+            |f, offset, bufs| super::pwrite_all_unvectored(f, offset, bufs, 0),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_the_rest_of_a_partial_write() {
+        check_pwrite_all_vectored("test_partial_write", 0, |f, offset, bufs| {
+            // A part that ends within a buffer (if it can).
+            let written = 3001;
+            let mut left = written;
+            let mut at = offset;
+            for buf in bufs {
+                let now = left.min(buf.len());
+                f.pwrite_all(at, &buf[..now])?;
+                left -= now;
+                at += now as u64;
+            }
+            super::pwrite_all_unvectored(f, offset, bufs, written)
+        });
     }
 }

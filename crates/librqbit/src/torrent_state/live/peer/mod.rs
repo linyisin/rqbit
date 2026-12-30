@@ -6,8 +6,11 @@
 //   - 2026-12-28: forget_all_inflight_requests() (choked by a peer without the Fast extension);
 //     set_state() records when the peer became Dead (upstream #363).
 //   - 2026-12-29: queued_uploads: the blocks the peer waits for ("cancel", bounded queue).
+//   - 2026-12-29: request_window; the requester is woken up when there is room for several
+//     requests.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
+pub mod request_window;
 pub mod stats;
 
 use std::collections::HashSet;
@@ -27,6 +30,7 @@ use tracing::debug;
 use crate::peer_connection::WriterRequest;
 use crate::stream_connect::ConnectionKind;
 use crate::type_aliases::BF;
+use request_window::RequestWindow;
 
 use super::PeerStates;
 
@@ -326,9 +330,11 @@ pub(crate) struct LivePeerState {
     pub ext: Box<PeerExtensions>,
 }
 
-/// qbt-rs: upload queue, Fast extension (BEP 6) and super seeding (BEP 16) state of a live peer.
+/// qbt-rs: request window, upload queue, Fast extension (BEP 6) and super seeding (BEP 16) state of a live peer.
 #[derive(Debug, Default)]
 pub(crate) struct PeerExtensions {
+    /// How many chunk requests the peer may have.
+    pub request_window: RequestWindow,
     /// Blocks the peer asked for that aren't being sent yet. The queues they pass
     /// through (rate limiter, writer) skip a block that isn't in here anymore.
     pub queued_uploads: HashSet<ChunkInfo>,
@@ -375,6 +381,21 @@ impl LivePeerState {
         }
     }
 
+    /// qbt-rs: whether a queued block may be sent now: the peer still wants it, and isn't choked or
+    /// it is one of its allowed fast pieces. Otherwise it is not queued anymore (libtorrent's
+    /// send_choke).
+    pub fn check_queued_upload(&mut self, chunk: &ChunkInfo) -> bool {
+        if !self.ext.queued_uploads.contains(chunk) {
+            return false;
+        }
+        let piece = chunk.piece_index.get();
+        let allowed = self.am_unchoked || self.ext.accept_fast.iter().any(|(p, _)| *p == piece);
+        if !allowed {
+            self.drop_queued_upload(chunk);
+        }
+        allowed
+    }
+
     /// qbt-rs: a queued block won't be sent; with the Fast extension the peer is told so.
     pub fn drop_queued_upload(&mut self, chunk: &ChunkInfo) {
         if self.ext.queued_uploads.remove(chunk) && self.supports_fast {
@@ -396,17 +417,30 @@ impl LivePeerState {
         self.request_slots_changed.clone()
     }
 
-    pub fn requested_inflight_count(&self) -> usize {
-        self.inflight_requests.len()
+    /// qbt-rs: not counting that the peer may choke us.
+    pub fn has_request_slot(&self) -> bool {
+        self.inflight_requests.len() < self.ext.request_window.size()
+    }
+
+    pub fn is_requested(&self, chunk: &ChunkInfo) -> bool {
+        self.inflight_requests.contains(chunk)
     }
 
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
+        self.ext
+            .request_window
+            .on_request(chunk, std::time::Instant::now());
         self.inflight_requests.insert(chunk)
     }
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
-            self.request_slots_changed.notify_waiters();
+            self.ext
+                .request_window
+                .on_chunk_received(chunk, std::time::Instant::now());
+            if self.inflight_requests.len() <= self.ext.request_window.refill_at() {
+                self.request_slots_changed.notify_waiters();
+            }
             return RemoveInflightRequestResult::Expected;
         }
 

@@ -3,6 +3,7 @@
 // in the extended handshake. Licensed under Apache-2.0 like the rest of rqbit.
 
 use std::{
+    num::NonZeroU32,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,7 +15,7 @@ use tokio::{
 };
 
 use super::e2e_fast_extension::{poll, seeder};
-use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions, limits::LimitsConfig};
 
 /// A tracker on 127.0.0.1 that records the User-Agent of each announce and answers with no peers.
 async fn tracker() -> (String, Arc<Mutex<Vec<String>>>) {
@@ -52,6 +53,11 @@ async fn tracker() -> (String, Arc<Mutex<Vec<String>>>) {
 async fn test_anonymous_mode() -> anyhow::Result<()> {
     super::test_util::setup_test_logging();
     let seeder = seeder().await?;
+    // The leecher disconnects when it has everything, so not too fast.
+    seeder.handle.set_ratelimits(LimitsConfig {
+        download_bps: None,
+        upload_bps: NonZeroU32::new(64 * 1024),
+    });
     let (tracker_url, agents) = tracker().await;
     let dir = tempfile::TempDir::with_prefix("rqbit_anon").unwrap();
     let session = Session::new_with_opts(

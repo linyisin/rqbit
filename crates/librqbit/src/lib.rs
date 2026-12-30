@@ -66,6 +66,7 @@ mod create_torrent_file;
 mod dht_utils;
 mod error;
 pub mod external_ip;
+mod fair_queue;
 mod fast_extension;
 pub mod file_info;
 mod file_ops;

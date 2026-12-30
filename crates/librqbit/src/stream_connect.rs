@@ -2,6 +2,7 @@
 //   - ConnectionOptions::encryption / StreamConnector::encryption() (MSE/PE policy).
 //   - 2026-11-22: HTTP proxies (http://, CONNECT tunnels) besides SOCKS5 for peer connections, and
 //     ConnectionOptions::proxy_trackers_only (qBittorrent's "Use proxy for peer connections" off).
+//   - 2026-12-29: TCP_NODELAY.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -92,6 +93,15 @@ pub(crate) async fn http_connect_for_tests(
 }
 
 /// qbt-rs: opens a tunnel to `addr` through an HTTP proxy (RFC 9110 CONNECT).
+/// qbt-rs: messages are collected before they are written (PeerConnection), so what is written
+/// should be sent. Otherwise the second message after the handshake waits until the peer has
+/// acknowledged the first one, which it may delay by 40 ms or more.
+pub(crate) fn set_nodelay(stream: &tokio::net::TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        debug!("error setting TCP_NODELAY: {e:#}");
+    }
+}
+
 async fn http_connect(
     proxy: &SocksProxyConfig,
     addr: SocketAddr,
@@ -126,6 +136,7 @@ async fn http_connect(
     if code != "200" {
         bail!("the HTTP proxy refused the tunnel: {status}");
     }
+    set_nodelay(&stream);
     Ok(stream)
 }
 
@@ -186,6 +197,7 @@ impl SocksProxyConfig {
         } else {
             tokio_socks::tcp::Socks5Stream::connect(proxy_addr, addr).await?
         };
+        set_nodelay(&stream);
         let stream: Box<dyn ProxyStream> = Box::new(stream);
         Ok(tokio::io::split(stream))
     }
@@ -381,6 +393,7 @@ impl StreamConnector {
                 tcp_res = &mut tcp_connect, if tcp_err.is_none() => {
                     match tcp_res {
                         Ok(Some(stream)) => {
+                            set_nodelay(&stream);
                             let (r, w) = stream.into_split();
                             return Ok((ConnectionKind::Tcp, Box::new(r), Box::new(w)));
                         },

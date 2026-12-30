@@ -5,6 +5,7 @@
 //   - 2026-12-29: TorrentStorage::set_file_wanted(): files the user didn't select aren't
 //     created; their share of pieces that other files need goes to a part file instead.
 //   - 2026-12-29: TorrentStorage::will_read().
+//   - 2026-12-31: pwrite_all_vectored() takes any number of buffers, not two.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 //! Storage engine for torrent data.
@@ -235,17 +236,18 @@ pub trait TorrentStorage: Send + Sync {
     /// write buf.len() bytes into the file at offset.
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()>;
 
+    /// write the buffers into the file at offset, one after the other.
     fn pwrite_all_vectored(
         &self,
         file_id: usize,
         offset: u64,
-        bufs: [IoSlice<'_>; 2],
+        bufs: &[IoSlice<'_>],
     ) -> anyhow::Result<usize> {
         let mut offset = offset;
         let mut size = 0;
 
         for ioslice in bufs {
-            self.pwrite_all(file_id, offset, &ioslice)?;
+            self.pwrite_all(file_id, offset, ioslice)?;
             offset += ioslice.len() as u64;
             size += ioslice.len();
         }
@@ -311,7 +313,7 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
         &self,
         file_id: usize,
         offset: u64,
-        bufs: [IoSlice<'_>; 2],
+        bufs: &[IoSlice<'_>],
     ) -> anyhow::Result<usize> {
         (**self).pwrite_all_vectored(file_id, offset, bufs)
     }

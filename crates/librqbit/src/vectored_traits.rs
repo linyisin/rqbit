@@ -1,3 +1,6 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-30: set_low_water().
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use std::{future::poll_fn, io::IoSliceMut, pin::Pin, task::Poll};
 
 use tokio::io::AsyncRead;
@@ -8,6 +11,9 @@ pub trait AsyncReadVectored: AsyncRead + Unpin {
         cx: &mut std::task::Context<'_>,
         vec: &mut [IoSliceMut<'_>],
     ) -> Poll<std::io::Result<usize>>;
+
+    /// qbt-rs: don't wake up for less than so many bytes, if the stream can do that. 1 is normal.
+    fn set_low_water(&self, _bytes: usize) {}
 }
 
 impl<T: ?Sized + AsyncReadVectored> AsyncReadVectored for &mut T {
@@ -18,6 +24,10 @@ impl<T: ?Sized + AsyncReadVectored> AsyncReadVectored for &mut T {
     ) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut **self).poll_read_vectored(cx, vec)
     }
+
+    fn set_low_water(&self, bytes: usize) {
+        (**self).set_low_water(bytes)
+    }
 }
 
 impl<T: ?Sized + AsyncReadVectored> AsyncReadVectored for Box<T> {
@@ -27,6 +37,10 @@ impl<T: ?Sized + AsyncReadVectored> AsyncReadVectored for Box<T> {
         vec: &mut [IoSliceMut<'_>],
     ) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut **self).poll_read_vectored(cx, vec)
+    }
+
+    fn set_low_water(&self, bytes: usize) {
+        (**self).set_low_water(bytes)
     }
 }
 
@@ -56,6 +70,28 @@ impl AsyncReadVectored for tokio::net::tcp::OwnedReadHalf {
                 res => return Poll::Ready(res),
             }
         }
+    }
+
+    // Linux also acknowledges what arrives at once then, although nobody reads it. Otherwise it
+    // waits with that, which makes transfers from far away slower.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn set_low_water(&self, bytes: usize) {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        let fd = AsRef::<tokio::net::TcpStream>::as_ref(self).as_raw_fd();
+        let value = libc::c_int::try_from(bytes).unwrap_or(libc::c_int::MAX);
+        #[allow(clippy::cast_possible_truncation)]
+        let len = size_of_val(&value) as libc::socklen_t;
+        // SAFETY: the socket is open, and the pointer and the size are those of `value`.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVLOWAT,
+                (&raw const value).cast(),
+                len,
+            )
+        };
     }
 }
 

@@ -4,11 +4,13 @@
 // still checked (the file isn't broken; see storage/filesystem/part_file.rs).
 // 2026-12-29: pieces and chunks are mapped to files with files_in_range() instead of walking
 // the whole file list for every 16 KiB.
-// 2026-12-29: hash_received(), hash_written() and write() for piece_writer.rs; write_chunk() is
-// gone.
+// 2026-12-29: hash_received(), read() and write() for piece_writer.rs; write_chunk() is gone.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{
+    io::IoSlice,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use anyhow::Context;
 use buffers::ByteBufOwned;
@@ -17,7 +19,6 @@ use librqbit_core::{
     merkle::PieceHasherV2,
     torrent_metainfo::ValidatedTorrentMetaV1Info,
 };
-use peer_binary_protocol::DoubleBufHelper;
 use sha1w::{ISha1, Sha1};
 use tracing::{debug, trace, warn};
 
@@ -236,29 +237,8 @@ impl<'a> FileOps<'a> {
 
     pub fn check_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<bool> {
         let mut hasher = self.piece_hasher();
-        self.hash_written(&mut hasher, piece_index, 0)?;
-        self.piece_hash_matches(piece_index, hasher)
-    }
-
-    pub(crate) fn piece_length(&self, piece_index: ValidPieceIndex) -> u32 {
-        self.torrent.lengths().piece_length(piece_index)
-    }
-
-    /// Feeds a piece from byte `from` to its end to the hasher, read from the files.
-    pub(crate) fn hash_written(
-        &self,
-        hasher: &mut PieceHasher,
-        piece_index: ValidPieceIndex,
-        from: u32,
-    ) -> anyhow::Result<()> {
-        if cfg!(feature = "_disable_disk_write_net_benchmark") {
-            return Ok(());
-        }
-        let len = self.piece_length(piece_index).saturating_sub(from);
-        if len == 0 {
-            return Ok(());
-        }
-        let offset = self.torrent.lengths().piece_offset(piece_index) + u64::from(from);
+        let len = self.piece_length(piece_index);
+        let offset = self.torrent.lengths().piece_offset(piece_index);
         let mut buf = vec![0u8; std::cmp::min(65536, len as usize)];
 
         for part in files_in_range(self.file_infos, offset, len.into()) {
@@ -267,7 +247,7 @@ impl<'a> FileOps<'a> {
                 part.file,
                 part.offset,
                 self.files,
-                hasher,
+                &mut hasher,
                 &mut buf,
                 part.len.try_into()?,
             )
@@ -278,7 +258,11 @@ impl<'a> FileOps<'a> {
                 )
             })?;
         }
-        Ok(())
+        self.piece_hash_matches(piece_index, hasher)
+    }
+
+    pub(crate) fn piece_length(&self, piece_index: ValidPieceIndex) -> u32 {
+        self.torrent.lengths().piece_length(piece_index)
     }
 
     /// Feeds received data to the hasher. What was sent for padding is ignored: it isn't
@@ -288,29 +272,20 @@ impl<'a> FileOps<'a> {
         hasher: &mut PieceHasher,
         piece_index: ValidPieceIndex,
         offset: u32,
-        data: [&[u8]; 2],
+        mut data: &[u8],
     ) {
         const ZEROS: [u8; 4096] = [0; 4096];
         let offset = self.torrent.lengths().piece_offset(piece_index) + u64::from(offset);
-        let len = data[0].len() + data[1].len();
-        let mut data = DoubleBufHelper::new(data[0], data[1]);
-        for part in files_in_range(self.file_infos, offset, len as u64) {
+        for part in files_in_range(self.file_infos, offset, data.len() as u64) {
             // It is at most the length of the data.
             #[allow(clippy::cast_possible_truncation)]
-            let mut len = part.len as usize;
+            let (now, later) = data.split_at(part.len as usize);
+            data = later;
             if !part.file.attrs.padding {
-                for slice in data.as_ioslices(len) {
-                    hasher.update(&slice);
-                }
-                data.advance(len);
-                continue;
-            }
-            data.advance(len);
-            if matches!(hasher, PieceHasher::V1(_)) {
-                while len > 0 {
-                    let now = len.min(ZEROS.len());
-                    hasher.update(&ZEROS[..now]);
-                    len -= now;
+                hasher.update(now);
+            } else if matches!(hasher, PieceHasher::V1(_)) {
+                for zeros in now.chunks(ZEROS.len()) {
+                    hasher.update(&ZEROS[..zeros.len()]);
                 }
             }
         }
@@ -364,11 +339,20 @@ impl<'a> FileOps<'a> {
         if result_buf.len() < chunk_info.size as usize {
             anyhow::bail!("read_chunk(): not enough capacity in the provided buffer")
         }
-        let offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
-        let mut buf = &mut result_buf[..chunk_info.size as usize];
+        trace!(?chunk_info, handle=%who_sent, "reading chunk");
+        let buf = &mut result_buf[..chunk_info.size as usize];
+        self.read(chunk_info.piece_index, chunk_info.offset, buf)
+    }
 
-        for part in files_in_range(self.file_infos, offset, chunk_info.size.into()) {
-            trace!(?chunk_info, handle=%who_sent, ?part, "reading chunk");
+    /// Reads a part of a piece that starts `offset` bytes into it.
+    pub(crate) fn read(
+        &self,
+        piece_index: ValidPieceIndex,
+        offset: u32,
+        mut buf: &mut [u8],
+    ) -> anyhow::Result<()> {
+        let offset = self.torrent.lengths().piece_offset(piece_index) + u64::from(offset);
+        for part in files_in_range(self.file_infos, offset, buf.len() as u64) {
             let (this_file, rest) = buf.split_at_mut(part.len.try_into()?);
             buf = rest;
             if part.file.attrs.padding {
@@ -384,7 +368,6 @@ impl<'a> FileOps<'a> {
                     })?;
             }
         }
-
         Ok(())
     }
 
@@ -393,30 +376,41 @@ impl<'a> FileOps<'a> {
         &self,
         piece_index: ValidPieceIndex,
         offset: u32,
-        data: [&[u8]; 2],
+        data: &[&[u8]],
     ) -> anyhow::Result<()> {
         if cfg!(feature = "_disable_disk_write_net_benchmark") {
             return Ok(());
         }
         let offset = self.torrent.lengths().piece_offset(piece_index) + u64::from(offset);
-        let mut data = DoubleBufHelper::new(data[0], data[1]);
+        let len: usize = data.iter().map(|d| d.len()).sum();
+        let mut data = data.iter().copied();
+        let mut rest: &[u8] = &[];
+        let mut bufs = Vec::with_capacity(data.len());
 
-        for part in files_in_range(self.file_infos, offset, data.len() as u64) {
+        for part in files_in_range(self.file_infos, offset, len as u64) {
             trace!(?piece_index, ?part, "writing");
-            let to_write = part.len.try_into()?;
-            if !part.file.attrs.padding {
-                let written = self
-                    .files
-                    .pwrite_all_vectored(part.file_idx, part.offset, data.as_ioslices(to_write))
-                    .with_context(|| {
-                        format!(
-                            "error writing to file {} ({:?})",
-                            part.file_idx, part.file.relative_filename
-                        )
-                    })?;
-                debug_assert_eq!(written, to_write);
+            bufs.clear();
+            let mut to_write: usize = part.len.try_into()?;
+            while to_write > 0 {
+                if rest.is_empty() {
+                    rest = data.next().context("bug: not enough data to write")?;
+                }
+                let (now, later) = rest.split_at(to_write.min(rest.len()));
+                bufs.push(IoSlice::new(now));
+                rest = later;
+                to_write -= now.len();
             }
-            data.advance(to_write);
+            if part.file.attrs.padding {
+                continue;
+            }
+            self.files
+                .pwrite_all_vectored(part.file_idx, part.offset, &bufs)
+                .with_context(|| {
+                    format!(
+                        "error writing to file {} ({:?})",
+                        part.file_idx, part.file.relative_filename
+                    )
+                })?;
         }
 
         Ok(())

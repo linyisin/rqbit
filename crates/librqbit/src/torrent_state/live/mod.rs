@@ -57,6 +57,13 @@
 //     downloading from us is loaded in larger parts (UPLOAD_READ_AHEAD).
 //   - 2026-12-29: being unchoked wakes the requester (more_pieces_notify, was on_bitfield_notify).
 //     After the allowed fast pieces it slept for up to 5 s.
+//   - 2026-12-29: faster and with less CPU: pieces are hashed and written by other threads while
+//     their peer goes on sending (receive_chunk, work_on_piece, were write_to_disk); the request
+//     window follows the peer's speed (RequestWindow); without an upload limit, blocks go
+//     straight to the peer's writer; chunks are received into the memory they are kept in
+//     (chunk_to_receive).
+//   - 2026-12-29: with an upload limit, the peers take turns (FairQueue); a silent peer is
+//     disconnected after 120 s, not 10.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -112,7 +119,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -148,7 +155,7 @@ use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
 
 use crate::{
     Error,
-    chunk_tracker::{ChunkMarkingResult, ChunkTracker, HaveNeededSelected},
+    chunk_tracker::{ChunkTracker, HaveNeededSelected},
     file_info::files_in_range,
     file_ops::FileOps,
     limits::Limits,
@@ -156,7 +163,7 @@ use crate::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
-    piece_writer::PieceWriter,
+    piece_writer::{self, Added, Chunk, PieceWriter, SharedPieceWriter, Worked},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -167,6 +174,7 @@ use crate::{
 use self::{
     peer::{
         PeerRx, PeerState, PeerTx, RemoveInflightRequestResult,
+        request_window::{self, RequestWindow},
         stats::{
             atomic::PeerCountersAtomic as AtomicPeerCounters,
             snapshot::{PeerStatsFilter, PeerStatsSnapshot},
@@ -175,6 +183,8 @@ use self::{
     peers::{PeerStates, new_peer_table},
     stats::{atomic::AtomicStats, snapshot::StatsSnapshot},
 };
+
+use crate::fair_queue::FairQueue;
 
 use super::{
     ManagedTorrentShared, TorrentMetadata,
@@ -283,22 +293,21 @@ pub struct TorrentStateLive {
     pub(crate) streams: Arc<TorrentStreams>,
     have_broadcast_tx: tokio::sync::broadcast::Sender<ValidPieceIndex>,
 
-    ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<(
-        PeerHandle,
-        tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-        ChunkInfo,
-    )>,
+    ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<QueuedUpload>,
     ratelimits: Arc<Limits>,
     /// qbt-rs: super seeding is on (it only applies while we have every piece).
     super_seeding: AtomicBool,
 }
+
+/// qbt-rs: a block that waits for the upload limit, and where to send it then.
+type QueuedUpload = (PeerHandle, PeerTx, ChunkInfo);
 
 impl TorrentStateLive {
     fn max_request_window(&self) -> usize {
         self.shared
             .options
             .peer_max_request_window
-            .unwrap_or(DEFAULT_PEER_REQUEST_WINDOW)
+            .unwrap_or(request_window::MAX)
             .max(1)
     }
 
@@ -330,11 +339,8 @@ impl TorrentStateLive {
         let (have_broadcast_tx, _) =
             tokio::sync::broadcast::channel((lengths.total_pieces() as usize).clamp(16, 1024));
 
-        let (ratelimit_upload_tx, ratelimit_upload_rx) = tokio::sync::mpsc::unbounded_channel::<(
-            PeerHandle,
-            tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-            ChunkInfo,
-        )>();
+        let (ratelimit_upload_tx, ratelimit_upload_rx) =
+            tokio::sync::mpsc::unbounded_channel::<QueuedUpload>();
         let ratelimits = paused.shared.ratelimits.clone();
 
         let state = Arc::new(TorrentStateLive {
@@ -548,32 +554,29 @@ impl TorrentStateLive {
 
     async fn task_upload_scheduler(
         self: Arc<Self>,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<(
-            PeerHandle,
-            tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-            ChunkInfo,
-        )>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<QueuedUpload>,
     ) -> crate::Result<()> {
-        while let Some((addr, tx, ci)) = rx.recv().await {
+        // qbt-rs: every peer in turn. In the order of arrival, one peer that requests a lot would
+        // keep the others waiting until they give up.
+        let mut queue = FairQueue::default();
+        loop {
+            if queue.is_empty() {
+                let Some((addr, tx, ci)) = rx.recv().await else {
+                    return Ok(());
+                };
+                queue.push(addr, (tx, ci));
+            }
+            while let Ok((addr, tx, ci)) = rx.try_recv() {
+                queue.push(addr, (tx, ci));
+            }
+            let Some((addr, (tx, ci))) = queue.pop() else {
+                continue;
+            };
             // qbt-rs: cancelled requests are skipped. Requests still queued when the peer got
-            // choked are rejected (Fast extension) or dropped, except for its allowed fast pieces
-            // (libtorrent's send_choke).
+            // choked are rejected (Fast extension) or dropped.
             let send = self
                 .peers
-                .with_live_mut(addr, "upload_scheduler", |l| {
-                    if !l.ext.queued_uploads.contains(&ci) {
-                        return false;
-                    }
-                    let allowed = l.am_unchoked
-                        || l.ext
-                            .accept_fast
-                            .iter()
-                            .any(|(p, _)| *p == ci.piece_index.get());
-                    if !allowed {
-                        l.drop_queued_upload(&ci);
-                    }
-                    allowed
-                })
+                .with_live_mut(addr, "upload_scheduler", |l| l.check_queued_upload(&ci))
                 .unwrap_or(false);
             if !send {
                 continue;
@@ -600,7 +603,6 @@ impl TorrentStateLive {
             }
             let _ = tx.send(WriterRequest::ReadChunkRequest(ci));
         }
-        Ok(())
     }
 
     async fn task_manage_incoming_peer(
@@ -621,13 +623,16 @@ impl TorrentStateLive {
             }
             counters.conn_flags.store(bits, Ordering::Relaxed);
         }
+        let (work_failed, mut work_failure) = unbounded_channel();
         let handler = PeerHandler {
             addr: checked_peer.addr,
             incoming: true,
             more_pieces_notify: Default::default(),
             pex_started: AtomicBool::new(false),
+            last_writer: Default::default(),
+            work_failed,
             read_ahead: Default::default(),
-            flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
+            i_am_choked: AtomicBool::new(true),
             state: self.clone(),
             tx,
             counters,
@@ -655,6 +660,7 @@ impl TorrentStateLive {
 
         let res = tokio::select! {
             r = requester => {r}
+            e = work_failure.recv() => {Err(e.map_or(Error::PeerTaskDead, Error::Anyhow))}
             r = peer_connection.manage_peer_incoming(
                 rx,
                 checked_peer,
@@ -689,13 +695,16 @@ impl TorrentStateLive {
             .ok_or(Error::BugPeerNotFound)?;
 
         counters.conn_flags.store(0, Ordering::Relaxed);
+        let (work_failed, mut work_failure) = unbounded_channel();
         let handler = PeerHandler {
             addr,
             incoming: false,
             more_pieces_notify: Default::default(),
             pex_started: AtomicBool::new(false),
+            last_writer: Default::default(),
+            work_failed,
             read_ahead: Default::default(),
-            flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
+            i_am_choked: AtomicBool::new(true),
             state: state.clone(),
             tx,
             counters,
@@ -736,6 +745,7 @@ impl TorrentStateLive {
             .fetch_add(1, Ordering::Relaxed);
         let res = tokio::select! {
             r = requester => {r}
+            e = work_failure.recv() => {Err(e.map_or(Error::PeerTaskDead, Error::Anyhow))}
             r = conn_manager => {r}
         };
 
@@ -1608,11 +1618,13 @@ impl TorrentStateLive {
     }
 }
 
-const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
-
 /// qbt-rs: the most requests one peer may have waiting (libtorrent's
 /// max_allowed_in_request_queue).
 const MAX_QUEUED_UPLOADS: usize = 2000;
+
+/// qbt-rs: smaller parts of pieces are hashed and written by the task that receives them. That takes
+/// less time than waking up another thread.
+const MIN_WORK_IN_BACKGROUND: u32 = 128 * 1024;
 
 /// qbt-rs: how much is loaded from the disk when a peer starts requesting a part of a piece.
 const UPLOAD_READ_AHEAD: u64 = 1024 * 1024;
@@ -1626,205 +1638,174 @@ const UPLOAD_READ_STEP: u64 = 512 * 1024;
 /// isn't loaded yet: at a low upload rate it could be dropped from memory again before it's sent.
 const MAX_LOADED_UPLOADS: usize = 512;
 
-struct PeerFlowControl {
-    i_am_choked: bool,
-    request_window: usize,
+/// qbt-rs: where the chunks of a piece go that `addr` is downloading. `None` if it isn't anymore.
+fn inflight_writer(
+    state: &TorrentStateLive,
+    addr: PeerHandle,
+    piece: ValidPieceIndex,
+) -> crate::Result<Option<Arc<SharedPieceWriter>>> {
+    let g = state.lock_read("inflight_writer");
+    let inflight = g.get_pieces()?.get_inflight(piece);
+    Ok(inflight
+        .filter(|i| i.peer == addr)
+        .map(|i| i.writer.clone()))
 }
 
-impl PeerFlowControl {
-    fn new(max_request_window: usize) -> Self {
-        Self {
-            i_am_choked: true,
-            request_window: max_request_window,
+/// qbt-rs: takes a received chunk. If the result isn't 0, the caller has to see to it that
+/// [`work_on_piece`] is called, for so many bytes.
+fn receive_chunk(
+    state: &TorrentStateLive,
+    shared: &Arc<SharedPieceWriter>,
+    chunk: &ChunkInfo,
+    data: [&[u8]; 2],
+) -> anyhow::Result<u32> {
+    if let Some(mut in_memory) = Chunk::new(*chunk) {
+        in_memory.copy_from(data);
+        return add_chunk(state, shared, in_memory);
+    }
+    // There is no room.
+    let piece = chunk.piece_index;
+    let result = state.shared.spawner.block_in_place(|| {
+        let _guard = state.per_piece_locks[piece.get_usize()].write();
+        if shared.is_abandoned() {
+            return Ok(());
+        }
+        state.file_ops().write(piece, chunk.offset, &data)
+    });
+    if let Err(e) = result {
+        state.on_fatal_error(e.context("error writing chunk to disk"))?;
+    }
+    let mut writer = shared.lock();
+    let added = writer.written_directly(state.lengths.piece_length(piece), chunk);
+    on_chunk_added(state, shared, chunk, writer, added)
+}
+
+/// qbt-rs: the same for a chunk that is in memory already.
+fn add_chunk(
+    state: &TorrentStateLive,
+    shared: &Arc<SharedPieceWriter>,
+    chunk: Chunk,
+) -> anyhow::Result<u32> {
+    let info = chunk.info;
+    let mut writer = shared.lock();
+    let added = writer.add(state.lengths.piece_length(info.piece_index), chunk);
+    on_chunk_added(state, shared, &info, writer, added)
+}
+
+fn on_chunk_added(
+    state: &TorrentStateLive,
+    shared: &Arc<SharedPieceWriter>,
+    chunk: &ChunkInfo,
+    mut writer: MutexGuard<'_, PieceWriter>,
+    added: Added,
+) -> anyhow::Result<u32> {
+    let piece = chunk.piece_index;
+    let Added::Taken { piece_complete } = added else {
+        debug!(?chunk, "received this chunk before, ignoring");
+        return Ok(0);
+    };
+    shared.on_chunk_received();
+    if piece_complete {
+        trace!(%piece, "all chunks received");
+        // Not in-flight anymore, so that nobody takes it over while its hash is being checked.
+        let taken = state
+            .lock_write("piece received")
+            .get_pieces_mut()?
+            .take_inflight(piece, shared);
+        match taken {
+            Some(downloaded_in) => writer.set_downloaded(downloaded_in),
+            None => {
+                debug!(%piece, "the piece was given to another peer, ignoring");
+                return Ok(0);
+            }
         }
     }
+    Ok(writer.start_working())
 }
 
-/// Writes a received chunk and, when it completes a piece, checks the hash and marks the piece.
-///
-/// qbt-rs: moved out of `PeerHandler::on_received_piece` (unchanged) so web seeds can use it.
-fn write_to_disk(
+/// qbt-rs: hashes and writes what has been received of a piece. When that completes it, marks it
+/// as downloaded or, if the hash is wrong, as needed again. Blocks.
+fn work_on_piece(
     state: &TorrentStateLive,
     addr: PeerHandle,
     counters: &AtomicPeerCounters,
-    piece: &Piece<ByteBuf<'_>>,
-    chunk_info: &ChunkInfo,
+    piece: ValidPieceIndex,
+    shared: &Arc<SharedPieceWriter>,
 ) -> anyhow::Result<()> {
-    let index = piece.index;
-
-    // If someone stole the piece by now, ignore it.
-    // However if they didn't, don't let them steal it while we are writing.
-    // So that by the time we are done writing AND if it was the last piece,
-    // we can actually checksum etc.
-    // Otherwise it might get into some weird state.
-    let (ppl_guard, writer) = {
-        let g = state.lock_read("check_steal");
-
-        let ppl = state
-            .per_piece_locks
-            .get(piece.index as usize)
-            .map(|l| l.read());
-
-        let writer = match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
-            Some(inflight) if inflight.peer == addr => inflight.writer.clone(),
-            Some(inflight) => {
-                debug!(
-                    "in-flight piece {} was stolen by {}, ignoring",
-                    chunk_info.piece_index, inflight.peer
-                );
-                // qbt-rs: redundant block (another peer has the piece now).
+    let piece_lock = &state.per_piece_locks[piece.get_usize()];
+    let (ok, full_piece_download_time) =
+        match piece_writer::work(shared, &state.file_ops(), piece, piece_lock) {
+            Ok(Worked::NotDone) => return Ok(()),
+            Ok(Worked::Checked { ok, downloaded_in }) => (ok, downloaded_in),
+            Err(e) => {
+                // The data can't be written or read back. If all of it was received, the piece is
+                // in nobody's hands now, so requeue it. Then stop. When the torrent was paused
+                // meanwhile there is no tracker: pausing requeued the piece.
                 state
-                    .session_stats
-                    .counters
-                    .wasted_bytes
-                    .fetch_add(piece.len() as u64, Ordering::Relaxed);
-                return Ok(());
-            }
-            None => {
-                debug!(
-                    "in-flight piece {} not found. it was probably completed by someone else",
-                    chunk_info.piece_index
-                );
-                state
-                    .session_stats
-                    .counters
-                    .wasted_bytes
-                    .fetch_add(piece.len() as u64, Ordering::Relaxed);
-                return Ok(());
+                    .lock_write("mark_piece_unreadable")
+                    .get_pieces_mut()?
+                    .requeue_if_hashing(piece);
+                return state.on_fatal_error(e.context(format!("error writing piece={piece}")));
             }
         };
-
-        (ppl, writer)
-    };
-
-    // While we hold per piece lock, noone can steal it.
-    // So we can proceed writing knowing that the piece is ours now and will still be by the time
-    // the write is finished.
-    //
-
-    // qbt-rs: hashes the chunk, and collects chunks into larger writes. Nobody else has the
-    // writer now, see above.
-    let mut writer = writer.lock();
-    let (first, second) = piece.data();
-    let (ops, data) = (state.file_ops(), [first, second]);
-    let spawner = &state.shared.spawner;
-    if !writer.add_in_memory(&ops, chunk_info, data)
-        && let Err(e) = spawner.block_in_place(|| writer.add(&ops, chunk_info, data))
-    {
-        return state.on_fatal_error(e.context("error writing chunk to disk"));
+    if !ok {
+        warn!(
+            id = state.shared.id,
+            info_hash = ?state.shared.info_hash,
+            ?addr,
+            "checksum for piece={piece} did not validate. disconnecting peer."
+        );
+        state
+            .lock_write("mark_piece_broken")
+            .get_pieces_mut()?
+            .mark_piece_hash_failed(piece);
+        // qbt-rs: the whole piece failed the hash check and is wasted.
+        state.session_stats.counters.wasted_bytes.fetch_add(
+            u64::from(state.lengths.piece_length(piece)),
+            Ordering::Relaxed,
+        );
+        state.new_pieces_notify.notify_waiters();
+        anyhow::bail!("i am probably a bogus peer. dying.")
     }
 
-    let full_piece_download_time = {
-        let mut g = state.lock_write("mark_chunk_downloaded");
-        let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(chunk_info);
-        trace!(?piece, chunk_marking_result=?chunk_marking_result);
+    state
+        .lock_write("mark_piece_downloaded")
+        .get_pieces_mut()?
+        .mark_piece_hash_ok(piece);
 
-        match chunk_marking_result {
-            Some(ChunkMarkingResult::Completed) => {
-                trace!("piece={} done, will write and checksum", piece.index);
-                // Remove from inflight to prevent others from stealing it during hash check.
-                g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
-            }
-            Some(ChunkMarkingResult::PreviouslyCompleted) => {
-                // TODO: we might need to send cancellations here.
-                debug!("piece={} was done by someone else, ignoring", piece.index);
-                return Ok(());
-            }
-            Some(ChunkMarkingResult::NotCompleted) => None,
-            None => {
-                anyhow::bail!(
-                    "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
-                    piece
-                );
-            }
-        }
-    };
+    // Global piece counters.
+    let piece_len = state.lengths.piece_length(piece) as u64;
+    state
+        .stats
+        .downloaded_and_checked_bytes
+        // This counter is used to compute "is_finished", so using
+        // stronger ordering.
+        .fetch_add(piece_len, Ordering::Release);
+    state
+        .stats
+        .downloaded_and_checked_pieces
+        // This counter is used to compute "is_finished", so using
+        // stronger ordering.
+        .fetch_add(1, Ordering::Release);
+    state
+        .stats
+        .have_bytes
+        .fetch_add(piece_len, Ordering::Relaxed);
+    #[allow(clippy::cast_possible_truncation)]
+    state.stats.total_piece_download_ms.fetch_add(
+        full_piece_download_time.as_millis() as u64,
+        Ordering::Relaxed,
+    );
 
-    // We don't care about per piece lock anymore, as it's removed from inflight pieces.
-    // It shouldn't impact perf anyway, but dropping just in case.
-    drop(ppl_guard);
+    // Per-peer piece counters.
+    counters.on_piece_completed(piece_len, full_piece_download_time);
+    state.peers.reset_peer_backoff(addr);
 
-    let full_piece_download_time = match full_piece_download_time {
-        Some(t) => t,
-        None => return Ok(()),
-    };
+    trace!(%piece, "successfully downloaded and verified");
 
-    let hash_ok = match spawner.block_in_place(|| writer.finish(&ops, chunk_info.piece_index)) {
-        Ok(ok) => ok,
-        Err(e) => {
-            // qbt-rs: the data can't be written or read back. Requeue the piece (it is in
-            // nobody's hands now, and was never downloaded again), and stop like for a failed
-            // write. When the torrent was paused meanwhile there is no tracker: pausing requeued
-            // the piece.
-            state
-                .lock_write("mark_piece_unreadable")
-                .get_pieces_mut()?
-                .mark_piece_hash_failed(chunk_info.piece_index);
-            return state.on_fatal_error(e.context(format!("error checking piece={index}")));
-        }
-    };
-    match hash_ok {
-        true => {
-            {
-                let mut g = state.lock_write("mark_piece_downloaded");
-                g.get_pieces_mut()?
-                    .mark_piece_hash_ok(chunk_info.piece_index);
-            }
+    state.on_piece_completed(piece)?;
 
-            // Global piece counters.
-            let piece_len = state.lengths.piece_length(chunk_info.piece_index) as u64;
-            state
-                .stats
-                .downloaded_and_checked_bytes
-                // This counter is used to compute "is_finished", so using
-                // stronger ordering.
-                .fetch_add(piece_len, Ordering::Release);
-            state
-                .stats
-                .downloaded_and_checked_pieces
-                // This counter is used to compute "is_finished", so using
-                // stronger ordering.
-                .fetch_add(1, Ordering::Release);
-            state
-                .stats
-                .have_bytes
-                .fetch_add(piece_len, Ordering::Relaxed);
-            #[allow(clippy::cast_possible_truncation)]
-            state.stats.total_piece_download_ms.fetch_add(
-                full_piece_download_time.as_millis() as u64,
-                Ordering::Relaxed,
-            );
-
-            // Per-peer piece counters.
-            counters.on_piece_completed(piece_len, full_piece_download_time);
-            state.peers.reset_peer_backoff(addr);
-
-            trace!(piece = index, "successfully downloaded and verified");
-
-            state.on_piece_completed(chunk_info.piece_index)?;
-
-            state.transmit_haves(chunk_info.piece_index);
-        }
-        false => {
-            warn!(
-                id = state.shared.id,
-                info_hash = ?state.shared.info_hash,
-                ?addr,
-                "checksum for piece={} did not validate. disconnecting peer.", index
-            );
-            state
-                .lock_write("mark_piece_broken")
-                .get_pieces_mut()?
-                .mark_piece_hash_failed(chunk_info.piece_index);
-            // qbt-rs: the whole piece failed the hash check and is wasted.
-            state.session_stats.counters.wasted_bytes.fetch_add(
-                u64::from(state.lengths.piece_length(chunk_info.piece_index)),
-                Ordering::Relaxed,
-            );
-            state.new_pieces_notify.notify_waiters();
-            anyhow::bail!("i am probably a bogus peer. dying.")
-        }
-    };
+    state.transmit_haves(piece);
     Ok(())
 }
 
@@ -1833,17 +1814,19 @@ fn write_to_disk(
 struct PeerHandler {
     state: Arc<TorrentStateLive>,
     counters: Arc<AtomicPeerCounters>,
-    // Semantically, we don't need a lock here, as this is only requested from
-    // one future (requester + manage_peer).
-    //
-    // However as PeerConnectionHandler takes &self everywhere, we need shared mutability.
-    // RefCell would do, but tokio is unhappy when we use it.
-    flow_control: Mutex<PeerFlowControl>,
+    i_am_choked: AtomicBool,
 
     // This is used to unpause chunk requester once the bitfield
     // is received.
     /// qbt-rs: more of the peer's pieces can be requested: it announced some, or unchoked us.
     more_pieces_notify: Notify,
+
+    /// qbt-rs: the writer of the piece the last chunk was for.
+    last_writer: Mutex<Option<(ValidPieceIndex, Weak<SharedPieceWriter>)>>,
+
+    /// qbt-rs: ends the peer's task: what it sent, which other threads work on, is bad or can't be
+    /// written. Not through `tx`: that would wait until all that is queued for the peer is sent.
+    work_failed: UnboundedSender<anyhow::Error>,
 
     /// qbt-rs: the part of the torrent the disk was last told to load for this peer.
     read_ahead: Mutex<std::ops::Range<u64>>,
@@ -2010,6 +1993,12 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
         self.state.set_peer_live(self.addr, handshake, ckind);
+        let max = self.state.max_request_window();
+        self.state
+            .peers
+            .with_live_mut(self.addr, "request window", |live| {
+                live.ext.request_window = RequestWindow::new(max, Instant::now());
+            });
         Ok(())
     }
 
@@ -2032,7 +2021,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         self.state
             .peers
             .with_live_mut(self.addr, "start_upload", |l| {
-                l.ext.queued_uploads.remove(chunk)
+                l.check_queued_upload(chunk) && l.ext.queued_uploads.remove(chunk)
             })
             .unwrap_or(false)
     }
@@ -2057,16 +2046,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         if let Some(reqq) = hs.reqq.and_then(|reqq| usize::try_from(reqq).ok())
             && reqq > 0
         {
-            let request_window = reqq.min(self.state.max_request_window());
-            let mut flow = self.lock_flow_control("update request window");
-            if flow.request_window != request_window {
-                debug!(
-                    reqq,
-                    request_window, "updated peer request window from extended handshake"
-                );
-                flow.request_window = request_window;
-                self.notify_request_slots_changed();
-            }
+            let max = reqq.min(self.state.max_request_window());
+            debug!(reqq, max, "peer's request queue size");
+            self.state
+                .peers
+                .with_live_mut(self.addr, "update request window", |live| {
+                    live.ext.request_window.set_max(max)
+                });
+            self.notify_request_slots_changed();
         }
 
         if !self.state.metadata.info.info().private
@@ -2108,6 +2095,32 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn unchoke_on_connect(&self) -> bool {
         false
+    }
+
+    fn chunk_to_receive(&self, index: u32, begin: u32, length: u32) -> Option<Chunk> {
+        let chunk = self.received_chunk_info(index, begin, length).ok()?;
+        let is_expected = self
+            .state
+            .peers
+            .with_live(self.addr, |live| live.is_requested(&chunk))
+            .unwrap_or(false);
+        is_expected.then(|| Chunk::new_to_receive(chunk)).flatten()
+    }
+
+    async fn on_received_chunk(&self, chunk: Chunk) -> anyhow::Result<()> {
+        let info = chunk.info;
+        if !self.on_chunk_arrived(&info).await? {
+            return Ok(());
+        }
+        self.store_chunk(&info, |state, writer| add_chunk(state, writer, chunk))
+            .await
+            .with_context(|| format!("error processing received chunk {info:?}"))
+    }
+
+    /// libtorrent's peer_timeout. A peer that chokes us has nothing to say for a while, and who
+    /// disconnects loses its chance to be unchoked.
+    fn silence_timeout(&self) -> Duration {
+        Duration::from_secs(120)
     }
 
     fn should_send_bitfield(&self) -> bool {
@@ -2502,15 +2515,30 @@ impl PeerHandler {
                 if queued <= MAX_LOADED_UPLOADS {
                     self.load_for_upload(&chunk_info);
                 }
-                self.state
-                    .ratelimit_upload_tx
-                    .send((self.addr, self.tx.clone(), chunk_info))?
+                if self.upload_is_limited() {
+                    self.state
+                        .ratelimit_upload_tx
+                        .send((self.addr, self.tx.clone(), chunk_info))?
+                } else {
+                    // qbt-rs: no detour through another task.
+                    self.tx.send(WriterRequest::ReadChunkRequest(chunk_info))?
+                }
             }
             Some((false, _)) => trace!(?request, "request is already queued"),
             None if fast => return reject(),
             None => debug!(?request, "too many queued requests, ignoring"),
         }
         Ok(())
+    }
+
+    fn upload_is_limited(&self) -> bool {
+        self.state.ratelimits.get_upload_bps().is_some()
+            || self
+                .state
+                .shared
+                .session
+                .upgrade()
+                .is_some_and(|s| s.ratelimits.get_upload_bps().is_some())
     }
 
     /// qbt-rs: tells the disk to load the part of the piece that starts with this block, unless
@@ -2765,23 +2793,12 @@ impl PeerHandler {
                     if chunk.offset >= data_len {
                         // Only padding: nobody sends it, it is all zeros.
                         let zeros = vec![0u8; chunk.size as usize];
-                        let message =
-                            Piece::<ByteBuf<'_>>::from_data(next.get(), chunk.offset, &zeros);
-                        self.state
-                            .shared
-                            .spawner
-                            .block_in_place_with_semaphore(|| {
-                                write_to_disk(
-                                    &self.state,
-                                    self.addr,
-                                    &self.counters,
-                                    &message,
-                                    &chunk,
-                                )
-                            })
-                            .await
-                            .context("error filling in v2 padding")
-                            .map_err(Error::Anyhow)?;
+                        self.store_chunk(&chunk, |state, writer| {
+                            receive_chunk(state, writer, &chunk, [&zeros, &[]])
+                        })
+                        .await
+                        .context("error filling in v2 padding")
+                        .map_err(Error::Anyhow)?;
                         continue;
                     }
                     chunk.size = chunk.size.min(data_len - chunk.offset);
@@ -2836,7 +2853,7 @@ impl PeerHandler {
     }
 
     fn on_i_am_choked(&self) -> anyhow::Result<()> {
-        self.lock_flow_control("i_am_choked = true").i_am_choked = true;
+        self.i_am_choked.store(true, Ordering::Relaxed);
         self.counters
             .set_conn_flag(peer::stats::atomic::conn_flags::REMOTE_UNCHOKED, false);
         // qbt-rs (upstream #797, libtorrent bt_peer_connection::on_choke): a peer without the
@@ -2899,7 +2916,7 @@ impl PeerHandler {
 
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
-        self.lock_flow_control("i_am_choked = false").i_am_choked = false;
+        self.i_am_choked.store(false, Ordering::Relaxed);
         self.counters
             .set_conn_flag(peer::stats::atomic::conn_flags::REMOTE_UNCHOKED, true);
         self.notify_request_slots_changed();
@@ -2909,16 +2926,53 @@ impl PeerHandler {
     }
 
     async fn on_received_piece(&self, piece: Piece<ByteBuf<'_>>) -> anyhow::Result<()> {
-        let piece_index = self
-            .state
-            .lengths
-            .validate_piece_index(piece.index)
-            .with_context(|| format!("peer sent an invalid piece {}", piece.index))?;
         let length: u32 = piece.len().try_into().context("bug")?;
+        let chunk = self.received_chunk_info(piece.index, piece.begin, length)?;
+        if !self.on_chunk_arrived(&chunk).await? {
+            return Ok(());
+        }
+        let (first, second) = piece.data();
+        self.store_chunk(&chunk, |state, writer| {
+            receive_chunk(state, writer, &chunk, [first, second])
+        })
+        .await
+        .with_context(|| format!("error processing received chunk {chunk:?}"))
+    }
+
+    fn received_chunk_info(
+        &self,
+        index: u32,
+        begin: u32,
+        length: u32,
+    ) -> anyhow::Result<ChunkInfo> {
+        let lengths = &self.state.lengths;
+        let piece_index = lengths
+            .validate_piece_index(index)
+            .with_context(|| format!("peer sent an invalid piece {index}"))?;
+        // qbt-rs: BitTorrent v2: the last block of a file comes without its padding.
+        let v2_data_len = self
+            .state
+            .metadata
+            .info
+            .v2_hashes()
+            .and_then(|h| h.piece_data_len(index));
+        match v2_data_len {
+            Some(data_len) => {
+                lengths.chunk_info_from_received_data_v2(piece_index, begin, length, data_len)
+            }
+            None => lengths.chunk_info_from_received_data(piece_index, begin, length),
+        }
+        .with_context(|| {
+            format!("peer sent us an invalid chunk: piece {index}, begin {begin}, length {length}")
+        })
+    }
+
+    /// Applies the limits and counts a received chunk. Returns whether we want it.
+    async fn on_chunk_arrived(&self, chunk: &ChunkInfo) -> anyhow::Result<bool> {
         // qbt-rs: download limits are applied here, before the next message is read, so a
         // limited torrent stops reading the socket and TCP slows the peer down (libtorrent also
         // takes bandwidth quota before reading from the socket).
-        if let Some(len) = NonZeroU32::new(length) {
+        if let Some(len) = NonZeroU32::new(chunk.size) {
             self.state.ratelimits.prepare_for_download(len).await?;
             if let Some(session) = self.state.torrent().session.upgrade()
                 && self.state.session_limits_apply(&session, self.addr)
@@ -2926,94 +2980,100 @@ impl PeerHandler {
                 session.ratelimits.prepare_for_download(len).await?;
             }
         }
-        // qbt-rs: BitTorrent v2: the last block of a file comes without its padding.
-        let v2_data_len = self
-            .state
-            .metadata
-            .info
-            .v2_hashes()
-            .and_then(|h| h.piece_data_len(piece_index.get()));
-        let chunk_info = match v2_data_len {
-            Some(data_len) => self.state.lengths.chunk_info_from_received_data_v2(
-                piece_index,
-                piece.begin,
-                length,
-                data_len,
-            ),
-            None => {
-                self.state
-                    .lengths
-                    .chunk_info_from_received_data(piece_index, piece.begin, length)
-            }
-        };
-        let chunk_info = match chunk_info {
-            Some(i) => i,
-            None => {
-                anyhow::bail!("peer sent us an invalid piece {:?}", piece,);
-            }
-        };
 
         // Peer chunk/byte counters.
+        let len = u64::from(chunk.size);
         self.counters
             .fetched_bytes
-            .fetch_add(piece.len() as u64, Ordering::Relaxed);
+            .fetch_add(len, Ordering::Relaxed);
         self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
 
-        let should_process = self
+        let session_counters = &self.state.session_stats.counters;
+        let is_wanted = self
             .state
             .peers
             .with_live_mut(self.addr, "inflight_requests.remove", |h| {
-                match h.remove_inflight_request(&chunk_info) {
+                match h.remove_inflight_request(chunk) {
                     RemoveInflightRequestResult::Expected => Ok(true),
                     RemoveInflightRequestResult::LateCanceled => {
-                        trace!(?piece, "peer sent us a chunk we did not ask for");
+                        trace!(?chunk, "peer sent us a chunk we did not ask for");
                         // qbt-rs: a block we no longer wanted is wasted.
-                        self.state
-                            .session_stats
-                            .counters
+                        session_counters
                             .wasted_bytes
-                            .fetch_add(piece.len() as u64, Ordering::Relaxed);
+                            .fetch_add(len, Ordering::Relaxed);
                         Ok(false)
                     }
                     RemoveInflightRequestResult::Unexpected => anyhow::bail!(
                         "peer sent us a piece we did not ask. Inflight requests: {:?}. Got: {:?}",
                         h.inflight_requests_debug(),
-                        piece,
+                        chunk,
                     ),
                 }
             })
             .context("peer not found")??;
 
-        if !should_process {
+        if is_wanted {
+            // This one is used to calculate download speed.
+            self.state
+                .stats
+                .fetched_bytes
+                .fetch_add(len, Ordering::Relaxed);
+            session_counters
+                .fetched_bytes
+                .fetch_add(len, Ordering::Relaxed);
+        }
+        Ok(is_wanted)
+    }
+
+    /// qbt-rs: keeps a chunk of a piece we are downloading, and has it hashed and written when there
+    /// is enough of it.
+    /// `store` is given what `receive_chunk` needs.
+    async fn store_chunk(
+        &self,
+        chunk: &ChunkInfo,
+        store: impl FnOnce(&TorrentStateLive, &Arc<SharedPieceWriter>) -> anyhow::Result<u32>,
+    ) -> anyhow::Result<()> {
+        piece_writer::wait_for_disk().await;
+        let piece = chunk.piece_index;
+        let last = self.last_writer.lock().clone();
+        let writer = match last {
+            Some((p, w)) if p == piece => w.upgrade().filter(|w| !w.is_abandoned()),
+            _ => None,
+        };
+        let writer = match writer {
+            Some(writer) => Some(writer),
+            None => inflight_writer(&self.state, self.addr, piece)?,
+        };
+        let Some(writer) = writer else {
+            debug!(%piece, "the piece was stolen or completed by someone else, ignoring");
+            self.state
+                .session_stats
+                .counters
+                .wasted_bytes
+                .fetch_add(u64::from(chunk.size), Ordering::Relaxed);
+            return Ok(());
+        };
+        *self.last_writer.lock() = Some((piece, Arc::downgrade(&writer)));
+
+        let ready = store(&self.state, &writer)?;
+        if ready == 0 {
             return Ok(());
         }
-
-        // This one is used to calculate download speed.
-        self.state
-            .stats
-            .fetched_bytes
-            .fetch_add(piece.len() as u64, Ordering::Relaxed);
-        self.state
-            .session_stats
-            .counters
-            .fetched_bytes
-            .fetch_add(piece.len() as u64, Ordering::Relaxed);
-
-        let write = || write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info);
-        // qbt-rs: most chunks only go to memory. Moving the other tasks of this thread to another
-        // one for each of them costs more than the work itself.
-        let piece_length = self.state.lengths.piece_length(chunk_info.piece_index);
-        if PieceWriter::will_write_after(piece_length, &chunk_info) {
-            self.state
-                .shared
-                .spawner
-                .block_in_place_with_semaphore(write)
-                .await
-        } else {
-            write()
+        let (state, addr, counters) = (self.state.clone(), self.addr, self.counters.clone());
+        let work = move || work_on_piece(&state, addr, &counters, piece, &writer);
+        let spawner = &self.state.shared.spawner;
+        if ready < MIN_WORK_IN_BACKGROUND {
+            return spawner.block_in_place_with_semaphore(work).await;
         }
-        .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
-
+        let (semaphore, failed) = (spawner.semaphore(), self.work_failed.clone());
+        tokio::spawn(async move {
+            let Ok(_permit) = semaphore.acquire().await else {
+                return;
+            };
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(work).await {
+                let _ = failed.send(e);
+            }
+        });
         Ok(())
     }
 
@@ -3094,7 +3154,7 @@ impl PeerHandler {
     }
 
     fn is_choked(&self) -> bool {
-        self.lock_flow_control("is_choked").i_am_choked
+        self.i_am_choked.load(Ordering::Relaxed)
     }
 
     // qbt-rs: Fast extension (BEP 6) helpers.
@@ -3314,32 +3374,15 @@ impl PeerHandler {
         }
     }
 
-    fn requested_inflight_count(&self) -> Option<usize> {
-        self.state
-            .peers
-            .with_live(self.addr, |live| live.requested_inflight_count())
-    }
-
     fn can_send_request(&self) -> bool {
-        let (i_am_choked, request_window) = {
-            let flow = self.lock_flow_control("can_send_request");
-            (flow.i_am_choked, flow.request_window)
-        };
-
         // qbt-rs: a choked peer may still serve its allowed fast pieces (BEP 6).
-        if i_am_choked && !self.has_allowed_fast_to_request() {
+        if self.is_choked() && !self.has_allowed_fast_to_request() {
             return false;
         }
-
-        self.requested_inflight_count()
-            .is_some_and(|requested| requested < request_window)
-    }
-
-    fn lock_flow_control(
-        &self,
-        reason: &'static str,
-    ) -> TimedExistence<MutexGuard<'_, PeerFlowControl>> {
-        TimedExistence::new(timeit(reason, || self.flow_control.lock()), reason)
+        self.state
+            .peers
+            .with_live(self.addr, |live| live.has_request_slot())
+            .unwrap_or(false)
     }
 
     fn request_slots_changed(&self) -> Option<Arc<Notify>> {

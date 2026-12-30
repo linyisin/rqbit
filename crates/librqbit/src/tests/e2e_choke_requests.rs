@@ -89,3 +89,38 @@ async fn test_requests_are_sent_again_after_choke_and_unchoke() -> anyhow::Resul
     })
     .await
 }
+
+// The client used to disconnect from peers that sent nothing for 10 s, and so never got unchoked by
+// peers that take longer (libtorrent moves an unchoke slot every 15 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_waits_for_a_silent_peer_to_unchoke() -> anyhow::Result<()> {
+    run(async {
+        let seed = start_seeder(SeederOpts::default()).await?;
+        let client = start_client(
+            &seed,
+            ClientOpts {
+                listen: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let mut peer =
+            FakePeer::connect(client.addr(), seed.info_hash, &peer_id(b"-FK0003-")).await?;
+        peer.bitfield(&[u8::MAX << (8 - PIECES)]).await?;
+        assert_eq!(
+            requests_within(&mut peer, Duration::from_secs(12)).await,
+            [],
+            "choked"
+        );
+        peer.unchoke().await?;
+        assert!(
+            !requests_within(&mut peer, Duration::from_secs(2))
+                .await
+                .is_empty()
+        );
+        client.session.stop().await;
+        seed.session.stop().await;
+        Ok(())
+    })
+    .await
+}

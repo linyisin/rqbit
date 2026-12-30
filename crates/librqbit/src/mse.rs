@@ -20,9 +20,9 @@
 // encrypted) or plaintext (only the handshake is obfuscated).
 
 use std::{
-    io,
+    io::{self, IoSliceMut},
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use anyhow::{Context as _, bail};
@@ -30,6 +30,8 @@ use librqbit_core::hash_id::Id20;
 use num_bigint::BigUint;
 use sha1w::{ISha1, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use crate::vectored_traits::AsyncReadVectored;
 
 /// What we do about encryption, like qBittorrent's "Encryption mode".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -59,20 +61,21 @@ pub const CRYPTO_RC4: u32 = 0x02;
 
 #[derive(Clone)]
 pub struct Rc4 {
-    s: [u8; 256],
+    /// The permutation of the bytes. Faster than an array of `u8`.
+    s: [u32; 256],
     i: u8,
     j: u8,
 }
 
 impl Rc4 {
     pub fn new(key: &[u8]) -> Rc4 {
-        let mut s = [0u8; 256];
-        for (v, i) in s.iter_mut().zip(0..=u8::MAX) {
+        let mut s = [0u32; 256];
+        for (v, i) in s.iter_mut().zip(0..) {
             *v = i;
         }
         let mut j: u8 = 0;
         for i in 0..256 {
-            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            j = j.wrapping_add(low(s[i])).wrapping_add(key[i % key.len()]);
             s.swap(i, j as usize);
         }
         Rc4 { s, i: 0, j: 0 }
@@ -87,15 +90,32 @@ impl Rc4 {
 
     /// Encrypts or decrypts in place (RC4 is symmetric).
     pub fn apply(&mut self, data: &mut [u8]) {
-        for b in data {
-            self.i = self.i.wrapping_add(1);
-            self.j = self.j.wrapping_add(self.s[self.i as usize]);
-            self.s.swap(self.i as usize, self.j as usize);
-            let k =
-                self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
-            *b ^= k;
+        // Eight bytes at a time take a third less time than one by one.
+        let (blocks, rest) = data.as_chunks_mut::<8>();
+        for block in blocks {
+            let key: [u8; 8] = std::array::from_fn(|_| self.next_byte());
+            *block = (u64::from_ne_bytes(*block) ^ u64::from_ne_bytes(key)).to_ne_bytes();
+        }
+        for b in rest {
+            *b ^= self.next_byte();
         }
     }
+
+    #[inline(always)]
+    fn next_byte(&mut self) -> u8 {
+        self.i = self.i.wrapping_add(1);
+        let a = self.s[self.i as usize];
+        self.j = self.j.wrapping_add(low(a));
+        let b = self.s[self.j as usize];
+        self.s[self.i as usize] = b;
+        self.s[self.j as usize] = a;
+        low(self.s[low(a.wrapping_add(b)) as usize])
+    }
+}
+
+#[inline(always)]
+fn low(n: u32) -> u8 {
+    n.to_le_bytes()[0]
 }
 
 // ───────────────────────────── Diffie-Hellman ─────────────────────────────
@@ -439,8 +459,41 @@ impl<R: AsyncRead + Unpin> AsyncRead for MseReader<R> {
     }
 }
 
+impl<R: AsyncReadVectored> AsyncReadVectored for MseReader<R> {
+    fn poll_read_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        vec: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let Some(first) = vec.iter_mut().find(|s| !s.is_empty()) else {
+                return Poll::Ready(Ok(0));
+            };
+            let mut buf = ReadBuf::new(first);
+            ready!(Pin::new(this).poll_read(cx, &mut buf)?);
+            return Poll::Ready(Ok(buf.filled().len()));
+        }
+        let len = ready!(Pin::new(&mut this.inner).poll_read_vectored(cx, vec)?);
+        if let Some(cipher) = this.cipher.as_mut() {
+            let mut left = len;
+            for slice in vec {
+                let received = left.min(slice.len());
+                cipher.apply(&mut slice[..received]);
+                left -= received;
+            }
+        }
+        Poll::Ready(Ok(len))
+    }
+
+    fn set_low_water(&self, bytes: usize) {
+        self.inner.set_low_water(bytes)
+    }
+}
+
 /// Encrypts everything written (if a cipher is set). Encrypted bytes that the inner writer
-/// hasn't accepted yet are kept and written before anything else.
+/// hasn't accepted yet are kept and written before anything else, so nothing may be sent for a while
+/// without `flush()`.
 pub struct MseWriter<W> {
     inner: W,
     cipher: Option<Rc4>,
@@ -527,6 +580,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for MseWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vectored_traits::{AsyncReadVectoredExt, AsyncReadVectoredIntoCompat};
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -547,6 +601,38 @@ mod tests {
             Rc4::new(key.as_bytes()).apply(&mut data);
             assert_eq!(data, hex(cipher), "{key}");
         }
+    }
+
+    #[test]
+    fn rc4_is_the_same_in_any_parts() {
+        let data: Vec<u8> = (0..=u8::MAX).cycle().take(1000).collect();
+        let mut whole = data.clone();
+        Rc4::new(b"Key").apply(&mut whole);
+        let mut parts = data.clone();
+        let mut rc4 = Rc4::new(b"Key");
+        for part in parts.chunks_mut(13) {
+            rc4.apply(part);
+        }
+        assert_eq!(whole, parts);
+    }
+
+    #[tokio::test]
+    async fn vectored_reads_decrypt_both_parts() {
+        let mut data = [7u8; 30];
+        Rc4::new(b"Key").apply(&mut data[5..]);
+        let inner = std::io::Cursor::new(data[5..].to_vec()).into_vectored_compat();
+        let mut r = MseReader::new(inner, vec![7; 5], Some(Rc4::new(b"Key")));
+        let mut got = [0u8; 40];
+        let mut len = 0;
+        loop {
+            let (a, b) = got[len..].split_at_mut(8.min(40 - len));
+            let mut parts = [IoSliceMut::new(a), IoSliceMut::new(b)];
+            match r.read_vectored(&mut parts).await.unwrap() {
+                0 => break,
+                n => len += n,
+            }
+        }
+        assert_eq!(got[..len], [7; 30]);
     }
 
     #[test]
