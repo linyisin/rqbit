@@ -64,7 +64,8 @@
 //     (chunk_to_receive).
 //   - 2026-12-29: with an upload limit, the peers take turns (FairQueue); a silent peer is
 //     disconnected after 120 s, not 10.
-//   - 2026-12-31: the session samples the speeds (sample_speed) instead of a task per torrent.
+//   - 2026-12-31: the session samples the speeds (sample_speed) instead of a task per torrent;
+//     the peer adder and the upload scheduler start when they are first needed.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -120,7 +121,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -295,7 +296,12 @@ pub struct TorrentStateLive {
     peer_limit: crate::connection_limit::ConnectionLimit,
 
     // The queue for peer manager to connect to them.
-    peer_queue_tx: UnboundedSender<SocketAddr>,
+    /// qbt-rs: this one and ratelimit_upload_tx are made, and the tasks that read them started,
+    /// when they are first needed: most torrents have no peers, and with thousands of torrents
+    /// that was a third of the memory.
+    peer_queue_tx: OnceLock<UnboundedSender<SocketAddr>>,
+    /// For starting tasks from threads that aren't the runtime's.
+    runtime: tokio::runtime::Handle,
 
     finished_notify: Notify,
     new_pieces_notify: Notify,
@@ -311,7 +317,7 @@ pub struct TorrentStateLive {
     pub(crate) streams: Arc<TorrentStreams>,
     have_broadcast_tx: tokio::sync::broadcast::Sender<ValidPieceIndex>,
 
-    ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<QueuedUpload>,
+    ratelimit_upload_tx: OnceLock<UnboundedSender<QueuedUpload>>,
     ratelimits: Arc<Limits>,
     /// qbt-rs: super seeding is on (it only applies while we have every piece).
     super_seeding: AtomicBool,
@@ -341,7 +347,6 @@ impl TorrentStateLive {
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
-        let (peer_queue_tx, peer_queue_rx) = unbounded_channel();
         let session = paused
             .shared
             .session
@@ -364,8 +369,6 @@ impl TorrentStateLive {
         let (have_broadcast_tx, _) =
             tokio::sync::broadcast::channel((lengths.total_pieces() as usize).clamp(16, 1024));
 
-        let (ratelimit_upload_tx, ratelimit_upload_rx) =
-            tokio::sync::mpsc::unbounded_channel::<QueuedUpload>();
         let ratelimits = paused.shared.ratelimits.clone();
 
         let state = Arc::new(TorrentStateLive {
@@ -412,7 +415,8 @@ impl TorrentStateLive {
                 }),
             ),
             new_pieces_notify: Notify::new(),
-            peer_queue_tx,
+            peer_queue_tx: Default::default(),
+            runtime: tokio::runtime::Handle::current(),
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
@@ -424,22 +428,10 @@ impl TorrentStateLive {
             per_piece_locks: (0..lengths.total_pieces())
                 .map(|_| RwLock::new(()))
                 .collect(),
-            ratelimit_upload_tx,
+            ratelimit_upload_tx: Default::default(),
             ratelimits,
             super_seeding: AtomicBool::new(false),
         });
-
-        state.spawn(
-            debug_span!(parent: state.shared.span.clone(), "peer_adder"),
-            format!("[{}]peer_adder", state.shared.id),
-            state.clone().task_peer_adder(peer_queue_rx),
-        );
-
-        state.spawn(
-            debug_span!(parent: state.shared.span.clone(), "upload_scheduler"),
-            format!("[{}]upload_scheduler", state.shared.id),
-            state.clone().task_upload_scheduler(ratelimit_upload_rx),
-        );
 
         // qbt-rs: download from the torrent's web seeds too.
         state.start_web_seeds();
@@ -454,6 +446,36 @@ impl TorrentStateLive {
         fut: impl std::future::Future<Output = crate::Result<()>> + Send + 'static,
     ) {
         spawn_with_cancel(span, name, self.cancellation_token.clone(), fut);
+    }
+
+    /// qbt-rs: connect to this peer when there is a free connection slot.
+    fn queue_peer(self: &Arc<Self>, addr: SocketAddr) -> crate::Result<()> {
+        let tx = self.peer_queue_tx.get_or_init(|| {
+            let (tx, rx) = unbounded_channel();
+            let _runtime = self.runtime.enter();
+            self.spawn(
+                debug_span!(parent: self.shared.span.clone(), "peer_adder"),
+                format!("[{}]peer_adder", self.shared.id),
+                self.clone().task_peer_adder(rx),
+            );
+            tx
+        });
+        tx.send(addr).ok().ok_or(Error::TorrentIsNotLive)
+    }
+
+    /// qbt-rs: send this block when the upload limit allows.
+    fn queue_upload(self: &Arc<Self>, upload: QueuedUpload) -> crate::Result<()> {
+        let tx = self.ratelimit_upload_tx.get_or_init(|| {
+            let (tx, rx) = unbounded_channel();
+            let _runtime = self.runtime.enter();
+            self.spawn(
+                debug_span!(parent: self.shared.span.clone(), "upload_scheduler"),
+                format!("[{}]upload_scheduler", self.shared.id),
+                self.clone().task_upload_scheduler(rx),
+            );
+            tx
+        });
+        tx.send(upload).ok().ok_or(Error::TorrentIsNotLive)
     }
 
     /// qbt-rs: called by the session once a second as long as it returns true, and again when the
@@ -929,16 +951,13 @@ impl TorrentStateLive {
         let _ = self.have_broadcast_tx.send(index);
     }
 
-    pub(crate) fn add_peer_if_not_seen(&self, addr: SocketAddr) -> crate::Result<bool> {
+    pub(crate) fn add_peer_if_not_seen(self: &Arc<Self>, addr: SocketAddr) -> crate::Result<bool> {
         match self.peers.add_if_not_seen(addr) {
             Some(handle) => handle,
             None => return Ok(false),
         };
 
-        self.peer_queue_tx
-            .send(addr)
-            .ok()
-            .ok_or(Error::TorrentIsNotLive)?;
+        self.queue_peer(addr)?;
         Ok(true)
     }
 
@@ -1455,7 +1474,10 @@ impl TorrentStateLive {
             .clone()
     }
 
-    pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
+    pub(crate) fn update_only_files(
+        self: &Arc<Self>,
+        only_files: &HashSet<usize>,
+    ) -> anyhow::Result<()> {
         let hns = self
             .lock_write("update_only_files")
             .get_pieces_mut()?
@@ -1569,7 +1591,7 @@ impl TorrentStateLive {
         }
     }
 
-    pub(crate) fn reconnect_all_not_needed_peers(&self) {
+    pub(crate) fn reconnect_all_not_needed_peers(self: &Arc<Self>) {
         let mut other_address = Vec::new();
         for mut p in self.peers.states.iter_mut() {
             let known_as = *p.key();
@@ -1578,7 +1600,7 @@ impl TorrentStateLive {
             };
             if addr != known_as {
                 other_address.push(addr);
-            } else if self.peer_queue_tx.send(addr).is_err() {
+            } else if self.queue_peer(addr).is_err() {
                 return;
             }
         }
@@ -2304,7 +2326,7 @@ impl PeerHandler {
             {
                 drop(pe);
                 if addr == handle {
-                    let _ = self.state.peer_queue_tx.send(addr);
+                    let _ = self.state.queue_peer(addr);
                 } else {
                     let _ = self.state.add_peer_if_not_seen(addr);
                 }
@@ -2378,11 +2400,7 @@ impl PeerHandler {
                         })
                         .unwrap_or(false);
                     if should_requeue {
-                        self.state
-                            .peer_queue_tx
-                            .send(handle)
-                            .ok()
-                            .ok_or(Error::TorrentIsNotLive)?;
+                        self.state.queue_peer(handle)?;
                     }
                     Ok::<_, Error>(())
                 },
@@ -2568,8 +2586,7 @@ impl PeerHandler {
                 }
                 if self.upload_is_limited() {
                     self.state
-                        .ratelimit_upload_tx
-                        .send((self.addr, self.tx.clone(), chunk_info))?
+                        .queue_upload((self.addr, self.tx.clone(), chunk_info))?
                 } else {
                     // qbt-rs: no detour through another task.
                     self.tx.send(WriterRequest::ReadChunkRequest(chunk_info))?

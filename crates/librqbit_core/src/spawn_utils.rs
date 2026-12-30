@@ -21,11 +21,14 @@ pub fn spawn<E: Display + Send + 'static>(
         // qbt-rs: only when someone listens: every peer and every torrent has tasks, and each
         // would wake up every 5 seconds for nothing.
         let traced = tracing::enabled!(tracing::Level::TRACE);
-        let mut trace_interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut trace_interval =
+            traced.then(|| tokio::time::interval(std::time::Duration::from_secs(5)));
 
         let result = loop {
             tokio::select! {
-                _ = trace_interval.tick(), if traced => trace!("still running"),
+                Some(_) = async { Some(trace_interval.as_mut()?.tick().await) }, if traced => {
+                    trace!("still running")
+                }
                 r = &mut fut => break r,
             }
         };
