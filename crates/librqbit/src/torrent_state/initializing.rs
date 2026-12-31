@@ -5,6 +5,7 @@
 // aren't are never created; see TorrentStorage::set_file_wanted()).
 // 2026-12-29: a piece that doesn't match its hash invalidates the fastresume data (only an
 // unreadable one did); the peers of a torrent started while it is checked are kept for later.
+// 2026-12-31: the full check isn't in the average time of disk jobs.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -251,7 +252,7 @@ impl TorrentStateInitializing {
                 let have_pieces = self
                     .shared
                     .spawner
-                    .block_in_place_with_semaphore(|| {
+                    .block_in_place_for_long(|| {
                         FileOps::new(&self.metadata.info, &self.files, &self.metadata.file_infos)
                             .initial_check(&self.checked_bytes, &self.pause_requested)
                     })

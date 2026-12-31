@@ -61,6 +61,7 @@
 //     set_trackers() saves the list. The tracker stream doesn't keep its session alive.
 //   - 2026-12-31: torrents are found by info hash without looking through all of them;
 //     take_changed_torrents(), torrent_count(); a session is restored on all threads.
+//   - 2026-12-31: disk_stats() (qBittorrent's "Performance statistics").
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -1763,6 +1764,11 @@ impl Session {
         callback: impl Fn(&mut dyn Iterator<Item = (TorrentId, &ManagedTorrentHandle)>) -> R,
     ) -> R {
         callback(&mut self.db.read().torrents.iter().map(|(id, t)| (*id, t)))
+    }
+
+    /// qbt-rs: how busy the disk is.
+    pub fn disk_stats(&self) -> crate::DiskStatsSnapshot {
+        self.spawner.disk_stats().snapshot()
     }
 
     /// qbt-rs: how many torrents there are.

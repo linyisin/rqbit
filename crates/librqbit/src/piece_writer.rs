@@ -35,7 +35,10 @@ use librqbit_core::{
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
-use crate::file_ops::{FileOps, PieceHasher};
+use crate::{
+    disk_stats::DiskStats,
+    file_ops::{FileOps, PieceHasher},
+};
 
 /// The most that is collected before it is hashed and written.
 const MAX_SEGMENT: u32 = 1024 * 1024;
@@ -405,8 +408,17 @@ pub(crate) fn work(
 }
 
 /// Waits until the disk has caught up, if necessary.
-pub(crate) async fn wait_for_disk() {
-    BUFFERS.wait_for_disk().await
+pub(crate) async fn wait_for_disk(stats: &DiskStats) {
+    if BUFFERS.is_disk_behind() {
+        let _waiting = stats.peer_waits_to_write();
+        BUFFERS.wait_for_disk().await
+    }
+}
+
+/// Bytes in memory, and the part of them that is ready to be written.
+pub(crate) fn buffered() -> (u64, u64) {
+    let bytes = |counter: &AtomicUsize| counter.load(Ordering::Relaxed) as u64;
+    (bytes(&BUFFERS.used), bytes(&BUFFERS.waiting))
 }
 
 enum Place {

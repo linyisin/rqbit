@@ -107,9 +107,23 @@ async fn test_only_changed_torrents_are_reported() -> anyhow::Result<()> {
         .into_handle()
         .context("handle")?;
     timeout(Duration::from_secs(20), download.wait_until_completed()).await??;
+    // Both used the disk: writing here, reading there.
+    for session in [&client, &seeder] {
+        assert!(session.disk_stats().finished_jobs > 0);
+    }
+    assert!(seeder.disk_stats().request_latency > Duration::ZERO);
     client.stop().await;
     follower.settle(&seed).await?;
     assert_ne!(follower.seen, idle, "uploaded something");
+
+    let disk = seeder.disk_stats();
+    let waiting = (
+        disk.queued_jobs,
+        disk.running_jobs,
+        disk.peers_waiting_to_read,
+        disk.peers_waiting_to_write,
+    );
+    assert_eq!(waiting, (0, 0, 0, 0));
 
     let running = follower.seen;
     seeder.pause(&seed).await?;

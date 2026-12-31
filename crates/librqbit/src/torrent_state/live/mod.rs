@@ -66,6 +66,7 @@
 //     disconnected after 120 s, not 10.
 //   - 2026-12-31: the session samples the speeds (sample_speed) instead of a task per torrent;
 //     the peer adder and the upload scheduler start when they are first needed.
+//   - 2026-12-31: disk jobs of downloads are counted (DiskStats).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 // The main logic of rqbit is here - connecting to peers, reading and writing messages
@@ -1738,7 +1739,10 @@ fn receive_chunk(
     }
     // There is no room.
     let piece = chunk.piece_index;
-    let result = state.shared.spawner.block_in_place(|| {
+    let spawner = &state.shared.spawner;
+    let job = spawner.disk_stats().queue();
+    let result = spawner.block_in_place(|| {
+        let _running = job.start();
         let _guard = state.per_piece_locks[piece.get_usize()].write();
         if shared.is_abandoned() {
             return Ok(());
@@ -3082,7 +3086,8 @@ impl PeerHandler {
         chunk: &ChunkInfo,
         store: impl FnOnce(&TorrentStateLive, &Arc<SharedPieceWriter>) -> anyhow::Result<u32>,
     ) -> anyhow::Result<()> {
-        piece_writer::wait_for_disk().await;
+        let spawner = &self.state.shared.spawner;
+        piece_writer::wait_for_disk(spawner.disk_stats()).await;
         let piece = chunk.piece_index;
         let last = self.last_writer.lock().clone();
         let writer = match last {
@@ -3110,14 +3115,18 @@ impl PeerHandler {
         }
         let (state, addr, counters) = (self.state.clone(), self.addr, self.counters.clone());
         let work = move || work_on_piece(&state, addr, &counters, piece, &writer);
-        let spawner = &self.state.shared.spawner;
         if ready < MIN_WORK_IN_BACKGROUND {
             return spawner.block_in_place_with_semaphore(work).await;
         }
         let (semaphore, failed) = (spawner.semaphore(), self.work_failed.clone());
+        let job = spawner.disk_stats().queue();
         tokio::spawn(async move {
             let Ok(_permit) = semaphore.acquire().await else {
                 return;
+            };
+            let work = move || {
+                let _running = job.start();
+                work()
             };
             if let Ok(Err(e)) = tokio::task::spawn_blocking(work).await {
                 let _ = failed.send(e);

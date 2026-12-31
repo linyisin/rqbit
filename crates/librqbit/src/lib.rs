@@ -10,6 +10,7 @@
 //   - 2026-11-24: ExcludedFileNames re-export.
 //   - 2026-11-26: BlockedPeer, BlockedPeerKind re-exports.
 //   - 2026-11-27: ContentLayout re-export.
+//   - 2026-12-31: disk_stats and torrent_marks modules.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 //!
@@ -64,6 +65,7 @@ mod chunk_tracker;
 mod connection_limit;
 mod create_torrent_file;
 mod dht_utils;
+mod disk_stats;
 mod error;
 pub mod external_ip;
 mod fair_queue;
@@ -118,6 +120,8 @@ pub use dht;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use peer_connection::PeerConnectionOptions;
+// qbt-rs
+pub use disk_stats::DiskStatsSnapshot;
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, BlockedPeer, BlockedPeerKind, ContentLayout,
     DhtSessionConfig, ExcludedFileNames, ListOnlyResponse, SUPPORTED_SCHEMES, Session,

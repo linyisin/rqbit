@@ -11,6 +11,7 @@
 //   - 2026-12-31: chunks are received into their own buffers (chunk_to_receive()).
 //   - 2026-12-29: "have" messages are collected for up to 100 ms (HAVE_DELAY).
 //   - 2026-12-29: PeerConnectionHandler::silence_timeout(); a keep-alive every 60 s, not 120.
+//   - 2026-12-31: reads for uploads are counted (DiskStats).
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -642,6 +643,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 }
 
                 if !reads.is_empty() {
+                    let disk = self.spawner.disk_stats();
+                    let (_waiting, start) = (disk.peer_waits_to_read(), Instant::now());
                     self.spawner
                         .block_in_place_with_semaphore(|| {
                             reads.drain(..).try_for_each(|(chunk, range)| {
@@ -650,6 +653,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         })
                         .await
                         .map_err(Error::ReadChunk)?;
+                    disk.request_answered(start.elapsed());
                 }
 
                 let mut written = 0;
