@@ -5,7 +5,9 @@
 // The algorithm follows libtorrent's `utp_socket_impl::do_ledbat`, `experienced_loss`, the
 // timeout handling in `utp_socket_impl::tick` (src/utp_stream.cpp) and `timestamp_history`
 // (src/timestamp_history.cpp), and its default settings (`utp_target_delay` 100 ms,
-// `utp_gain_factor` 3000 bytes, `utp_loss_multiplier` 50 %). libtorrent's notice:
+// `utp_gain_factor` 3000 bytes, `utp_loss_multiplier` 50 %, `utp_cwnd_reduce_timer` 100 ms).
+// 2027-01-01: losses halve the window at most once per 100 ms, and the growth during recovery is
+// kept, as in libtorrent. libtorrent's notice:
 //
 //   Copyright (c) 2010, 2014, 2016, 2018-2021, Arvid Norberg
 //   Copyright (c) 2016-2017, Alden Torres
@@ -59,6 +61,10 @@ const GAIN_BYTES: f64 = 3000.;
 const LOSS_MULTIPLIER: f64 = 0.5;
 // After an RTO while nothing is in flight libtorrent only decays the window to 2/3;
 // librqbit-utp does not tell the controller that, so a timeout always resets to one MSS.
+
+/// libtorrent `utp_cwnd_reduce_timer`: losses cut the window at most this often. On short paths a
+/// few random losses would otherwise keep it at a few packets.
+const REDUCE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// libtorrent `timestamp_history::history_size`: base delay is the minimum of this many minutes.
 const HISTORY_SIZE: usize = 20;
@@ -143,6 +149,8 @@ pub struct Ledbat {
     /// The last queuing delays (microseconds); `None` until the first sample.
     recent: [Option<u32>; RECENT_SAMPLES],
     recent_index: usize,
+    /// When a loss last cut the window.
+    last_cut: Option<Instant>,
 }
 
 impl core::fmt::Debug for Ledbat {
@@ -171,6 +179,7 @@ impl Ledbat {
             last_step: now,
             recent: [None; RECENT_SAMPLES],
             recent_index: 0,
+            last_cut: None,
         }
     }
 
@@ -206,12 +215,10 @@ impl CongestionController for Ledbat {
         self.mss
     }
 
-    fn on_recovered(&mut self, new_cwnd_bytes: usize, new_sshthresh: usize) {
-        self.cwnd = (new_cwnd_bytes as f64)
-            .min(self.rwnd)
-            .max(2. * self.mss_f());
-        self.ssthresh = new_sshthresh as f64;
-        self.slow_start = false;
+    /// The window was cut when the loss was noticed and has kept growing with the ACKs since then
+    /// (libtorrent has no separate recovery phase). Don't throw that growth away.
+    fn on_recovered(&mut self, new_cwnd_bytes: usize, _new_sshthresh: usize) {
+        self.cwnd = self.cwnd.max((new_cwnd_bytes as f64).min(self.rwnd));
     }
 
     fn on_delay_sample(&mut self, now: Instant, delay_us: u32) {
@@ -263,8 +270,14 @@ impl CongestionController for Ledbat {
     }
 
     /// Packet loss (libtorrent `experienced_loss`): cut the window in half.
-    fn on_enter_recovery(&mut self, _now: Instant) {
-        self.cwnd = (self.cwnd * LOSS_MULTIPLIER).max(self.mss_f());
+    fn on_enter_recovery(&mut self, now: Instant) {
+        let cut_recently = self
+            .last_cut
+            .is_some_and(|last| now.saturating_duration_since(last) < REDUCE_INTERVAL);
+        if !cut_recently {
+            self.last_cut = Some(now);
+            self.cwnd = (self.cwnd * LOSS_MULTIPLIER).max(self.mss_f());
+        }
         self.ssthresh = self.cwnd;
         self.slow_start = false;
     }

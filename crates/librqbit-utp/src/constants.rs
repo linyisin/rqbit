@@ -1,3 +1,6 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2027-01-01: more connections per socket, SYN resends.
+// Licensed under Apache-2.0 like the rest of librqbit-utp; this notice satisfies section 4(b).
+
 // TODO: make MTU configurable and auto-detectable,
 // or at least shrink it down for VPNs and other common shrink reasons.
 
@@ -47,7 +50,15 @@ pub const RECOVERY_TRACING_LOG_LEVEL: Level = Level::TRACE;
 // How long to wait to kill the connection if the remote is non-responsive.
 pub const DEFAULT_REMOTE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub const DEFAULT_MAX_ACTIVE_STREAMS_PER_SOCKET: NonZeroUsize = non_zero_const!(128);
+// qbt-rs: was 128. The session has its own limit for connections; this one only stops a flood.
+pub const DEFAULT_MAX_ACTIVE_STREAMS_PER_SOCKET: NonZeroUsize = non_zero_const!(4096);
+
+/// The size of the UDP receive buffer that we ask the system for (it gives less if it has to).
+pub const UDP_RECV_BUFFER: usize = 32 * 1024 * 1024;
+
+/// A SYN without an answer is sent again after this long, and once more after twice as long.
+pub const SYN_RESEND_INTERVAL: Duration = Duration::from_secs(1);
+pub const SYN_RESENDS: u32 = 2;
 
 pub const SACK_DUP_THRESH: u8 = 3;
 pub const SACK_DEPTH: usize = 64;

@@ -1,3 +1,5 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2027-01-01: lost MTU probes are sent again with
+// the same contents; an idle connection isn't closed because the remote has nothing to say.
 // Modified by qbt-rs, 2026-12-28: clippy cleanup (collapsed nested ifs, struct initializer).
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-26: the remote's one-way delay
 // measurements go to the congestion controller, and the echoed timestamp difference is measured
@@ -42,7 +44,7 @@ use crate::{
     stream::UtpStream,
     stream_rx::{AssemblerAddRemoveResult, UserRx},
     stream_tx::{UserTx, UtpStreamWriteHalf},
-    stream_tx_segments::{OnAckResult, PopExpiredProbe, Segments},
+    stream_tx_segments::{ExpiredProbe, OnAckResult, Segments},
     traits::{Transport, UtpEnvironment},
     utils::{DropGuardSendBeforeDeath, update_optional_waker},
 };
@@ -288,10 +290,33 @@ macro_rules! send_data {
                     IoSlice::new(first),
                     IoSlice::new(second),
                 ];
-                $self.this_poll.transport_pending = $self
-                    .socket
-                    .try_poll_send_to_vectored($cx, &bufs, $self.remote, hlen + plen)
-                    .map_err(Error::Send)?;
+                let total = hlen + plen;
+                let sent = if $segment_iter_item.is_mtu_probe() {
+                    $self
+                        .socket
+                        .try_poll_send_probe($cx, &bufs, $self.remote, total)
+                } else {
+                    $self
+                        .socket
+                        .try_poll_send_to_vectored($cx, &bufs, $self.remote, total)
+                };
+                let sent = match sent {
+                    // The system has learned in the meantime that the probe doesn't fit. It was sent
+                    // before, so it has to be the same bytes again, in fragments.
+                    Err(e)
+                        if e.raw_os_error() == Some(libc::EMSGSIZE)
+                            && $segment_iter_item.is_mtu_probe()
+                            && $segment_iter_item.send_count() > 0 =>
+                    {
+                        $segment_iter_item.give_up_probing();
+                        $self.segment_sizes.on_probe_failed(plen);
+                        $self
+                            .socket
+                            .try_poll_send_to_vectored($cx, &bufs, $self.remote, total)
+                    }
+                    sent => sent,
+                };
+                $self.this_poll.transport_pending = sent.map_err(Error::Send)?;
             }
 
             if $self.this_poll.transport_pending {
@@ -578,6 +603,22 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                     )
             });
 
+        // A probe, or one that failed, can be larger than a small window. If nothing is in flight, no ACK
+        // will come to open the window, so one segment may always go.
+        if remaining_cwnd > 0
+            && self
+                .user_tx_segments
+                .calc_flight_size(self.last_sent_seq_nr)
+                == 0
+            && let Some(first) = self
+                .user_tx_segments
+                .iter_mut_for_sending(Some(self.last_sent_seq_nr + 1))
+                .next()
+            && first.payload_size() <= self.last_remote_window as usize
+        {
+            remaining_cwnd = remaining_cwnd.max(first.payload_size());
+        }
+
         let mut sent_count = 0;
 
         let mut message_too_long = None;
@@ -626,7 +667,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
         }
 
         if let Some((seq_nr, size)) = message_too_long {
-            if self.user_tx_segments.pop_mtu_probe(seq_nr) {
+            if self.user_tx_segments.pop_unsent_mtu_probe(seq_nr) {
                 debug!("popped too large MTU probe, will retry");
                 self.segment_sizes.on_probe_failed(size);
                 self.segment_sizes.disarm_cooldown();
@@ -812,11 +853,11 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
             return Ok(());
         }
 
-        match self.user_tx_segments.pop_expired_mtu_probe(
+        match self.user_tx_segments.expire_mtu_probe(
             self.timers.retransmit.expired(self.this_poll.now),
             self.socket_opts.mtu_probe_max_retransmissions,
         ) {
-            PopExpiredProbe::Expired {
+            ExpiredProbe::Expired {
                 rewind_to,
                 payload_size,
             } => {
@@ -832,11 +873,11 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                 }
                 self.segment_sizes.on_probe_failed(payload_size);
             }
-            PopExpiredProbe::NotExpired => {
+            ExpiredProbe::NotExpired => {
                 trace!("MTU probe hasnt expired yet");
                 return Ok(());
             }
-            PopExpiredProbe::Empty => {}
+            ExpiredProbe::Empty => {}
         }
 
         let segmented_len = self.user_tx_segments.total_len_bytes();
@@ -1282,7 +1323,17 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                             debug_every_ms!(500, header=%hdr.short_repr(), offset, ?self.last_consumed_remote_seq_nr, "out of order");
                         }
 
-                        self.restart_remote_inactivity_timer();
+                        if self.user_tx_segments.is_empty()
+                            && self.state.our_fin_if_unacked().is_none()
+                        {
+                            // We are not waiting for anything, so silence means nothing. BitTorrent
+                            // peers may have nothing to say for two minutes.
+                            self.timers
+                                .remote_inactivity_timer
+                                .turn_off("received data, TX is empty");
+                        } else {
+                            self.restart_remote_inactivity_timer();
+                        }
                         self.last_consumed_remote_seq_nr += sequence_numbers as u16;
                         self.consumed_but_unacked_bytes =
                             self.consumed_but_unacked_bytes.saturating_add(bytes);

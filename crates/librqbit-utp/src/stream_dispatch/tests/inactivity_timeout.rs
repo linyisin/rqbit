@@ -248,3 +248,28 @@ async fn test_inactivity_timeout_our_fin_unacked() {
         other => panic!("Expected inactivity error, got: {other:?}"),
     }
 }
+
+/// BitTorrent peers can be quiet for two minutes. Only an unanswered packet means that the remote is gone.
+#[tokio::test]
+async fn silence_after_receiving_data_is_fine() {
+    setup_test_logging();
+    let opts = SocketOpts {
+        remote_inactivity_timeout: Some(Duration::from_secs(5)),
+        ..Default::default()
+    };
+    let mut t = make_test_vsock(opts, false);
+    t.send_data(1, 100, "have");
+    t.poll_once_assert_pending().await;
+    t.take_sent();
+    t.env.increment_now(Duration::from_secs(110));
+    t.poll_once_assert_pending().await;
+
+    // Waiting for an ACK is different, even if the last thing that happened was receiving data.
+    let stream = t.stream.as_mut().unwrap();
+    stream.write_all(b"hello").await.unwrap();
+    t.poll_once_assert_pending().await;
+    t.send_data(2, 100, "have");
+    t.poll_once_assert_pending().await;
+    t.env.increment_now(Duration::from_secs(6));
+    assert!(matches!(t.poll_once().await, Poll::Ready(Err(_))));
+}

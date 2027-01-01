@@ -1,3 +1,5 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2027-01-01: a SYN that gets lost is sent again, and
+//   only MTU probes forbid fragmentation.
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-12-29: from upstream 1776dba3, a UDP receive
 //   error about one datagram (Windows) no longer ends the dispatcher.
 // Modified by qbt-rs, 2026-12-28: clippy cleanup (collapsed nested ifs, struct initializer).
@@ -22,7 +24,6 @@ use crate::{
     Error,
     constants::{TX_BUF_SIZE_PER_VSOCK_INITIAL_DEFAULT, TX_BUF_SIZE_PER_VSOCK_MAX_DEFAULT},
 };
-use dontfrag::UdpSocketExt;
 use librqbit_dualstack_sockets::{BindDevice, BindOpts, UdpSocket};
 use rustc_hash::FxHashMap as HashMap;
 use tokio_util::sync::CancellationToken;
@@ -32,7 +33,8 @@ use crate::{
     congestion::CongestionController,
     constants::{
         DEFAULT_MAX_ACTIVE_STREAMS_PER_SOCKET, DEFAULT_REMOTE_INACTIVITY_TIMEOUT, IPV4_HEADER,
-        RX_BUF_SIZE_PER_VSOCK_DEFAULT, UDP_HEADER, UTP_HEADER,
+        RX_BUF_SIZE_PER_VSOCK_DEFAULT, SYN_RESEND_INTERVAL, SYN_RESENDS, UDP_HEADER,
+        UDP_RECV_BUFFER, UTP_HEADER,
     },
     message::UtpMessage,
     metrics::METRICS,
@@ -226,6 +228,7 @@ impl<V> RequestWithSpan<V> {
 
 pub(crate) enum ControlRequest {
     ConnectRequest(SocketAddr, ConnectToken, ConnectRequest),
+    ResendSyn(SocketAddr, ConnectToken),
     ConnectDropped(SocketAddr, ConnectToken),
 
     Shutdown(StreamRecvKey),
@@ -236,6 +239,9 @@ impl std::fmt::Debug for ControlRequest {
         match self {
             ControlRequest::ConnectRequest(socket_addr, token, _) => {
                 write!(f, "ConnectRequest({socket_addr}, {token})")
+            }
+            ControlRequest::ResendSyn(socket_addr, token) => {
+                write!(f, "ResendSyn({socket_addr}, {token})")
             }
             ControlRequest::ConnectDropped(socket_addr, token) => {
                 write!(f, "ConnectDropped({socket_addr}, {token})")
@@ -254,6 +260,7 @@ struct Connecting {
     token: ConnectToken,
     start: Instant,
     seq_nr: SeqNr,
+    connection_id: SeqNr,
     requester: ConnectRequest,
 }
 
@@ -292,6 +299,10 @@ impl ConnectingPerAddr {
             }
         }
         None
+    }
+
+    fn get_by_token(&mut self, token: ConnectToken) -> Option<&mut Connecting> {
+        self.slots.iter_mut().flatten().find(|c| c.token == token)
     }
 
     fn pop_by_token(&mut self, token: ConnectToken) -> Option<Connecting> {
@@ -472,19 +483,8 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                     return;
                 }
                 let conn_id = self.get_next_free_conn_id(addr);
-                let header = UtpHeader {
-                    htype: Type::ST_SYN,
-                    connection_id: conn_id,
-                    timestamp_microseconds: (self.env.now() - self.socket.created).as_millis()
-                        as u32,
-                    timestamp_difference_microseconds: 0,
-                    wnd_size: 0,
-                    seq_nr: self.env.random_u16().into(),
-                    ack_nr: 0.into(),
-                    extensions: Default::default(),
-                };
-                let mut buf = [0u8; UTP_HEADER as usize];
-                header.serialize(&mut buf).unwrap();
+                let seq_nr = self.env.random_u16().into();
+                let buf = self.syn_packet(conn_id, seq_nr);
                 match self.socket.transport.send_to(&buf, addr).await {
                     Ok(len) if len == buf.len() => {}
                     Ok(len) => {
@@ -504,7 +504,8 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 }
                 let c = Connecting {
                     token,
-                    seq_nr: header.seq_nr,
+                    seq_nr,
+                    connection_id: conn_id,
                     requester: sender,
                     start: self.env.now(),
                 };
@@ -513,6 +514,19 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 } else {
                     // This is super rare, can be warn.
                     warn!("too many concurrent connectins to {addr}");
+                }
+            }
+            ControlRequest::ResendSyn(addr, token) => {
+                let connecting = self.connecting.get_mut(&addr);
+                let Some(c) = connecting.and_then(|c| c.get_by_token(token)) else {
+                    return;
+                };
+                // The round trip is measured from the last one.
+                c.start = self.env.now();
+                let (conn_id, seq_nr) = (c.connection_id, c.seq_nr);
+                let buf = self.syn_packet(conn_id, seq_nr);
+                if let Err(e) = self.socket.transport.send_to(&buf, addr).await {
+                    debug!(?addr, "error sending SYN again: {e:#}");
                 }
             }
             ControlRequest::ConnectDropped(addr, token) => {
@@ -530,6 +544,22 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 self.streams.remove(&key);
             }
         }
+    }
+
+    fn syn_packet(&self, connection_id: SeqNr, seq_nr: SeqNr) -> [u8; UTP_HEADER as usize] {
+        let header = UtpHeader {
+            htype: Type::ST_SYN,
+            connection_id,
+            timestamp_microseconds: (self.env.now() - self.socket.created).as_micros() as u32,
+            timestamp_difference_microseconds: 0,
+            wnd_size: 0,
+            seq_nr,
+            ack_nr: 0.into(),
+            extensions: Default::default(),
+        };
+        let mut buf = [0u8; UTP_HEADER as usize];
+        header.serialize(&mut buf).unwrap();
+        buf
     }
 
     fn streams_full(&self) -> bool {
@@ -727,6 +757,9 @@ pub struct UtpSocket<T, E> {
     opts: ValidatedSocketOpts,
 
     pub(crate) cancellation_token: CancellationToken,
+
+    /// Held while an MTU probe is sent.
+    probe_lock: parking_lot::Mutex<()>,
 }
 
 impl<T: Transport, E: UtpEnvironment> std::fmt::Debug for UtpSocket<T, E> {
@@ -793,29 +826,12 @@ impl UtpSocketUdp {
         )
         .map_err(|e| Error::Dualstack(Box::new(e)))?;
 
-        if bind_addr.is_ipv4() {
-            if let Err(e) = sock.socket().set_dontfrag_v4(true) {
-                warn!("error setting IPV4_DONTFRAG: {e:#}");
-            }
-        } else if let Err(e) = sock.socket().set_dontfrag_v6(true) {
-            debug!("error setting IPV6_DONTFRAG: {e:#}");
-        }
+        // Linux sets DF on its own. Only MTU probes need it (see Transport::set_dont_fragment).
+        Transport::set_dont_fragment(&sock, false);
 
         // Try to set RCVBUF as high as possible to fit all of RX window into
         // the UDP socket buffer in case librqbit-utp isn't consuming from the socket fast enough.
-        let so_recvbuf = {
-            let max_vsocks = opts
-                .max_live_vsocks
-                .unwrap_or(DEFAULT_MAX_ACTIVE_STREAMS_PER_SOCKET);
-            let rx_bufsize = opts
-                .vsock_rx_bufsize_bytes
-                .unwrap_or(RX_BUF_SIZE_PER_VSOCK_DEFAULT)
-                .get()
-                * 10
-                / 8; // add some heuristic overhead for uTP and ACK packets.
-            max_vsocks.get() * rx_bufsize
-        };
-        try_set_udp_rcvbuf(sock.socket(), so_recvbuf);
+        try_set_udp_rcvbuf(sock.socket(), UDP_RECV_BUFFER);
 
         Self::new_with_opts(sock, Default::default(), opts)
     }
@@ -855,6 +871,7 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
             env: env.copy(),
             accept_requests: accept_tx,
             cancellation_token: opts.cancellation_token.clone(),
+            probe_lock: Default::default(),
         });
 
         let dispatcher = Dispatcher {
@@ -906,7 +923,7 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
 
     #[tracing::instrument(level = "debug", name="utp_socket:connect", skip(self), fields(local=?self.local_addr))]
     pub async fn connect(self: &Arc<Self>, remote: SocketAddr) -> crate::Result<UtpStream> {
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         let token = NEXT_CONNECT_TOKEN.fetch_add(1, Ordering::Relaxed);
         METRICS.connection_attempts.increment(1);
         METRICS.connecting.increment(1);
@@ -933,7 +950,29 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
             &self.control_requests,
         );
 
-        let stream_or_err = rx.await.ok().ok_or(Error::DispatcherDead)?;
+        let mut answer = None;
+        for attempt in 0..SYN_RESENDS {
+            let wait = SYN_RESEND_INTERVAL * 2u32.pow(attempt);
+            match tokio::time::timeout(wait, &mut rx).await {
+                Ok(a) => {
+                    answer = Some(a);
+                    break;
+                }
+                Err(_) => {
+                    let resend = ControlRequest::ResendSyn(remote, token);
+                    self.control_requests
+                        .send(resend)
+                        .ok()
+                        .ok_or(Error::DispatcherDead)?;
+                }
+            }
+        }
+        // The caller decides how long to wait after the last one.
+        let answer = match answer {
+            Some(answer) => answer,
+            None => rx.await,
+        };
+        let stream_or_err = answer.ok().ok_or(Error::DispatcherDead)?;
         send_drop_guard.disarm();
         if stream_or_err.is_ok() {
             fail_guard.disarm();
@@ -980,6 +1019,23 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
             }
         }
         Ok(false)
+    }
+
+    /// Send an MTU probe: the network has to drop it if it's too large for some link.
+    pub(crate) fn try_poll_send_probe(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[IoSlice<'_>],
+        addr: SocketAddr,
+        total_len: usize,
+    ) -> std::io::Result<bool> {
+        // Another probe must not turn the option off in between. Normal packets may slip in: they fit,
+        // and if they don't, they get sent again.
+        let _guard = self.probe_lock.lock();
+        self.transport.set_dont_fragment(true);
+        let result = self.try_poll_send_to_vectored(cx, bufs, addr, total_len);
+        self.transport.set_dont_fragment(false);
+        result
     }
 
     pub(crate) fn try_poll_send_to_vectored(
@@ -1081,5 +1137,30 @@ mod tests {
         .await
         .context("timeout")??;
         Ok(())
+    }
+
+    /// The first packet gets lost as easily as any other.
+    #[tokio::test(start_paused = true)]
+    async fn lost_syn_is_sent_again() {
+        setup_test_logging();
+        let interface = MockInterface::new();
+        let client = interface.create_socket((Ipv4Addr::LOCALHOST, 1).into());
+        let server = interface.create_socket((Ipv4Addr::LOCALHOST, 2).into());
+        let connect = async |lost: usize| {
+            interface
+                .lose
+                .store(lost, std::sync::atomic::Ordering::Relaxed);
+            let connect = client.connect(server.bind_addr());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                try_join!(connect, server.accept())
+            })
+            .await
+        };
+        let (_client, _server) = connect(1).await.expect("one lost").unwrap();
+        let (_client, _server) = connect(2).await.expect("two lost").unwrap();
+        // Nobody there: no more packets, the caller decides when to give up.
+        assert!(connect(100).await.is_err());
+        let left = interface.lose.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(100 - left, 3, "sent three times");
     }
 }

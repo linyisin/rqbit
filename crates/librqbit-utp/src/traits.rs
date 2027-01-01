@@ -1,3 +1,6 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2027-01-01: Transport::set_dont_fragment.
+// Licensed under Apache-2.0 like the rest of librqbit-utp; this notice satisfies section 4(b).
+
 use std::{
     future::Future,
     net::SocketAddr,
@@ -5,7 +8,9 @@ use std::{
     time::Instant,
 };
 
+use dontfrag::UdpSocketExt;
 use librqbit_dualstack_sockets::{PollSendToVectored, UdpSocket};
+use tracing::trace;
 
 use crate::metrics::METRICS;
 
@@ -33,6 +38,10 @@ pub trait Transport: PollSendToVectored + Send + Sync + Unpin + 'static {
 
     // The local address transport is bound to. Used only for logging.
     fn bind_addr(&self) -> SocketAddr;
+
+    /// Whether the network has to drop the following packets when they are too large, instead of
+    /// fragmenting them. Off, except while an MTU probe is sent.
+    fn set_dont_fragment(&self, _on: bool) {}
 }
 
 impl Transport for UdpSocket {
@@ -66,6 +75,18 @@ impl Transport for UdpSocket {
 
     fn bind_addr(&self) -> SocketAddr {
         UdpSocket::bind_addr(self)
+    }
+
+    fn set_dont_fragment(&self, on: bool) {
+        // IPv4 on a dual stack socket needs the IPv4 option.
+        let v4 = self.socket().set_dontfrag_v4(on);
+        let v6 = match UdpSocket::bind_addr(self) {
+            SocketAddr::V4(_) => Ok(()),
+            SocketAddr::V6(_) => self.socket().set_dontfrag_v6(on),
+        };
+        if let Err(e) = v4.and(v6) {
+            trace!(on, "error setting DONTFRAG: {e:#}");
+        }
     }
 }
 

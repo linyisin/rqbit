@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     future::{Future, poll_fn},
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::Poll,
 };
 
@@ -20,6 +23,8 @@ type Msg = (SocketAddr, Vec<u8>);
 pub struct MockInterface {
     sockets: Mutex<HashMap<SocketAddr, UnboundedSender<Msg>>>,
     pub env: MockUtpEnvironment,
+    /// Lose this many of the next packets.
+    pub lose: AtomicUsize,
 }
 
 impl MockInterface {
@@ -27,6 +32,7 @@ impl MockInterface {
         Arc::new(Self {
             sockets: Default::default(),
             env: MockUtpEnvironment::new(),
+            lose: Default::default(),
         })
     }
 
@@ -94,6 +100,12 @@ impl MockUtpTransport {
 
     #[tracing::instrument(name = "MockUtpTransport::send", skip(self, buf), fields(?target))]
     pub fn send(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        let lose = &self.inner.interface.lose;
+        let left = lose.load(Ordering::Relaxed);
+        if left > 0 {
+            lose.store(left - 1, Ordering::Relaxed);
+            return Ok(buf.len());
+        }
         match self.inner.interface.sockets.lock().get(&target) {
             Some(tx) => match tx.send((self.bind_addr, buf.to_owned())) {
                 Ok(_) => {}
@@ -150,6 +162,9 @@ impl PollSendToVectored for MockUtpTransport {
 struct RememberingTransportLocked {
     messages: Vec<Msg>,
     max_payload_len: Option<usize>,
+    // Only for packets that must not be fragmented.
+    max_probe_len: Option<usize>,
+    dont_fragment: bool,
 }
 
 #[derive(Clone)]
@@ -170,8 +185,15 @@ impl RememberingTransport {
         self.locked.lock().max_payload_len = Some(len);
     }
 
+    pub fn set_max_probe_len(&mut self, len: usize) {
+        self.locked.lock().max_probe_len = Some(len);
+    }
+
     pub fn send(&self, addr: SocketAddr, buf: &[u8]) -> std::io::Result<()> {
         let mut g = self.locked.lock();
+        if g.dont_fragment && g.max_probe_len.is_some_and(|l| buf.len() > l) {
+            return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+        }
         if g.max_payload_len.is_some_and(|l| buf.len() > l) {
             // NOTE: we STILL push the message so that we can detect it later.
             g.messages.push((addr, buf.to_owned()));
@@ -214,6 +236,10 @@ impl Transport for RememberingTransport {
     ) -> Poll<std::io::Result<usize>> {
         self.send(target, buf)?;
         Poll::Ready(Ok(buf.len()))
+    }
+
+    fn set_dont_fragment(&self, on: bool) {
+        self.locked.lock().dont_fragment = on;
     }
 
     fn bind_addr(&self) -> SocketAddr {

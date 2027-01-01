@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2027-01-01: an MTU probe that got lost is sent
+// again as it was instead of being cut into different packets with the same numbers.
+// Licensed under Apache-2.0 like the rest of librqbit-utp; this notice satisfies section 4(b).
+
 // uTP doesn't resegment, so we pre-segment TX once.
 // We also store the delivered state of the segments here.
 //
@@ -14,7 +18,9 @@
 //
 // The last segment MAY be an MTU probe, where we try to send a segment larger than
 // a known working size, in attempt to increase throughput. If it's not delivered in time,
-// it's removed and will need to be requeued again.
+// it becomes a normal segment: same number, same bytes, but the network may fragment it. It must
+// not be replaced by a smaller one: maybe only the ACK got lost, and then the remote has already
+// used the bytes that the replacement would leave for the next segment.
 //
 // The downside is no new segments can be enqueued while an MTU probe is outstanding.
 use std::{
@@ -40,6 +46,8 @@ pub struct Segment {
     sent: SentStatus,
 
     is_mtu_probe: bool,
+    // Was a probe that failed. Its delivery doesn't prove that this size fits without fragments.
+    was_mtu_probe: bool,
 
     // IsLost() from rfc6675
     is_lost: bool,
@@ -84,6 +92,20 @@ impl Segment {
 
     pub fn is_mtu_probe(&self) -> bool {
         self.is_mtu_probe
+    }
+
+    /// The payload size that the path is known to carry in one piece, if this was delivered.
+    fn proven_payload_size(&self) -> usize {
+        if self.was_mtu_probe {
+            0
+        } else {
+            self.payload_size
+        }
+    }
+
+    fn give_up_probing(&mut self) {
+        self.is_mtu_probe = false;
+        self.was_mtu_probe = true;
     }
 
     fn last_sent(&self) -> Option<Instant> {
@@ -145,6 +167,11 @@ impl SegmentForSending<'_> {
 
     pub fn is_mtu_probe(&self) -> bool {
         self.segment.is_mtu_probe()
+    }
+
+    /// The probe was too large: from now on it's a normal segment that may be fragmented.
+    pub fn give_up_probing(&mut self) {
+        self.segment.give_up_probing();
     }
 
     pub fn is_delivered(&self) -> bool {
@@ -245,7 +272,7 @@ impl std::fmt::Debug for Pipe {
 }
 
 #[derive(Debug)]
-pub enum PopExpiredProbe {
+pub enum ExpiredProbe {
     Expired {
         rewind_to: SeqNr,
         payload_size: usize,
@@ -316,6 +343,7 @@ impl Segments {
             payload_offset_absolute: self.offset,
             is_delivered: false,
             is_mtu_probe,
+            was_mtu_probe: false,
             sent: SentStatus::NotSent,
             is_lost: false,
             is_expired: false,
@@ -326,10 +354,15 @@ impl Segments {
         true
     }
 
-    pub fn pop_mtu_probe(&mut self, seq_nr: SeqNr) -> bool {
+    /// Remove the probe at the end, if it was never sent.
+    pub fn pop_unsent_mtu_probe(&mut self, seq_nr: SeqNr) -> bool {
         let last_segment_seq_nr = self.snd_una + self.segments.len() as u16 - 1;
         match self.segments.pop_back() {
-            Some(s) if last_segment_seq_nr == seq_nr && s.is_mtu_probe && !s.is_delivered => true,
+            Some(s) if last_segment_seq_nr == seq_nr && s.is_mtu_probe && s.send_count() == 0 => {
+                self.offset -= s.payload_size as u64;
+                self.len_bytes -= s.payload_size;
+                true
+            }
             Some(s) => {
                 self.segments.push_back(s);
                 false
@@ -338,34 +371,25 @@ impl Segments {
         }
     }
 
-    /// Try to pop an MTU probe if it's expired.
-    pub fn pop_expired_mtu_probe(
+    /// If the last segment is an MTU probe that expired, turn it into a normal segment.
+    pub fn expire_mtu_probe(
         &mut self,
         retransmit_timed_out: bool,
         max_probe_retransmissions: usize,
-    ) -> PopExpiredProbe {
-        match self.segments.pop_back() {
-            Some(s) => match (retransmit_timed_out, s.is_mtu_probe) {
-                (_, _) if s.is_delivered => {
-                    self.segments.push_back(s);
-                    PopExpiredProbe::Empty
+    ) -> ExpiredProbe {
+        let rewind_to = self.snd_una + self.segments.len() as u16 - 2;
+        match self.segments.back_mut() {
+            Some(s) if s.is_mtu_probe && !s.is_delivered => {
+                if !retransmit_timed_out || s.retransmit_count() < max_probe_retransmissions {
+                    return ExpiredProbe::NotExpired;
                 }
-                (true, true) if s.retransmit_count() >= max_probe_retransmissions => {
-                    PopExpiredProbe::Expired {
-                        payload_size: s.payload_size,
-                        rewind_to: self.snd_una + self.segments.len() as u16 - 1,
-                    }
+                s.give_up_probing();
+                ExpiredProbe::Expired {
+                    payload_size: s.payload_size,
+                    rewind_to,
                 }
-                (_, true) => {
-                    self.segments.push_back(s);
-                    PopExpiredProbe::NotExpired
-                }
-                (_, false) => {
-                    self.segments.push_back(s);
-                    PopExpiredProbe::Empty
-                }
-            },
-            None => PopExpiredProbe::Empty,
+            }
+            _ => ExpiredProbe::Empty,
         }
     }
 
@@ -394,7 +418,7 @@ impl Segments {
                 payload_size += segment.payload_size;
                 self.snd_una += 1;
                 self.len_bytes -= segment.payload_size;
-                max_acked_payload_size = max_acked_payload_size.max(segment.payload_size);
+                max_acked_payload_size = max_acked_payload_size.max(segment.proven_payload_size());
             }
         }
 
@@ -411,7 +435,8 @@ impl Segments {
                     if !segment.is_delivered && is_sacked {
                         segment.is_delivered = true;
                         segment.update_rtt(now, &mut new_rtt);
-                        max_acked_payload_size = max_acked_payload_size.max(segment.payload_size);
+                        max_acked_payload_size =
+                            max_acked_payload_size.max(segment.proven_payload_size());
                         newly_sacked_segment_count += 1;
                         newly_sacked_byte_count += segment.payload_size;
                     }

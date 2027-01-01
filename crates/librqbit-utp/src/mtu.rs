@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2027-01-01: the first probe has the size of the
+// link; searching only starts if that fails. Licensed under Apache-2.0 like the rest of librqbit-utp;
+// this notice satisfies section 4(b).
+
 // Calculations for payload sizes that we should be sending, based on MTU and successfully
 // delivered payloads so far. Binary searches (probes) the payload size until convergence.
 use crate::constants::{IPV4_HEADER, IPV6_HEADER, UDP_HEADER, UTP_HEADER};
@@ -9,6 +13,10 @@ pub struct SegmentSizes {
     // The maximum uTP payload size to probe for. Calculated from link MTU
     // (default 1500, ethernet)
     max_ss: u16,
+
+    // Most paths carry what the link does. Searching from the start costs a round trip per step,
+    // while the window is still small.
+    max_failed: bool,
 
     cooldown_remaining_packets: u16,
     cooldown_max_packets: u16,
@@ -53,6 +61,7 @@ impl SegmentSizes {
         Self {
             min_ss,
             max_ss,
+            max_failed: false,
             cooldown_remaining_packets: 1,
             cooldown_max_packets: config.probe_expiry_cooldown_packets,
         }
@@ -86,7 +95,15 @@ impl SegmentSizes {
         self.cooldown_max_packets = new_value
     }
 
+    #[cfg(test)]
+    pub fn search_from_the_start(&mut self) {
+        self.max_failed = true;
+    }
+
     fn next_probe(&self) -> u16 {
+        if !self.max_failed {
+            return self.max_ss;
+        }
         (self.min_ss + (self.max_ss - self.min_ss) / 2 + 1).min(self.max_ss)
     }
 
@@ -95,6 +112,7 @@ impl SegmentSizes {
     }
 
     pub fn on_probe_failed(&mut self, size: usize) {
+        self.max_failed = true;
         self.max_ss = self
             .max_ss
             .min((size as u16).saturating_sub(1))

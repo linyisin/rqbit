@@ -1,8 +1,6 @@
 // Tests for stream API.
 
-use std::{future::poll_fn, pin::Pin, task::Poll};
-
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     raw::{Type::*, UtpHeader},
@@ -98,15 +96,13 @@ async fn test_repeated_eof_read_2() {
     assert_eq!(r.read(&mut buf).await.unwrap(), 0);
 }
 
+/// Like TCP: flush() doesn't wait until the remote has the data. A writer that flushes after every
+/// batch would otherwise send one batch per round trip.
 #[tokio::test]
-async fn test_flush_works() {
+async fn test_flush_does_not_wait_for_ack() {
     setup_test_logging();
     let mut t = make_test_vsock(Default::default(), false);
-
-    let (_reader, writer) = t.stream.take().unwrap().split();
-    let mut writer = tokio::io::BufWriter::new(writer);
-
-    // Allow sending by setting window size
+    let (_reader, mut writer) = t.stream.take().unwrap().split();
     t.send_msg(
         UtpHeader {
             htype: ST_STATE,
@@ -117,57 +113,18 @@ async fn test_flush_works() {
         },
         "",
     );
-
-    // Write some data and initiate shutdown
-    writer.write_all(b"hello").await.unwrap();
-
-    // Ensure nothing gets sent.
     t.poll_once_assert_pending().await;
-    t.assert_sent_empty();
 
-    // Ensure flush blocks at first
-    let flush_result = poll_fn(|cx| {
-        let res = Pin::new(&mut writer).poll_flush(cx);
-        Poll::Ready(res)
-    })
-    .await;
-    assert!(flush_result.is_pending());
-
-    // Now we send the data.
+    writer.write_all(b"hello").await.unwrap();
+    writer.flush().await.unwrap();
     t.poll_once_assert_pending().await;
     assert_eq!(
         t.take_sent(),
         vec![cmphead!(ST_DATA, seq_nr = 101, payload = "hello")],
     );
+    writer.flush().await.unwrap();
 
-    // Ensure flush is still blocked until the data is ACKed.
-    let flush_result = poll_fn(|cx| {
-        let res = Pin::new(&mut writer).poll_flush(cx);
-        Poll::Ready(res)
-    })
-    .await;
-    assert!(flush_result.is_pending());
-
-    // Acknowledge the data
-    t.send_msg(
-        UtpHeader {
-            htype: ST_STATE,
-            seq_nr: 0.into(),
-            ack_nr: 101.into(),
-            ..Default::default()
-        },
-        "",
-    );
-    t.poll_once_assert_pending().await;
-
-    // Ensure flush completes at first
-    let flush_result = poll_fn(|cx| {
-        let res = Pin::new(&mut writer).poll_flush(cx);
-        Poll::Ready(res)
-    })
-    .await;
-    match flush_result {
-        Poll::Ready(result) => result.unwrap(),
-        Poll::Pending => panic!("flush should have completed"),
-    };
+    // The connection died with data that never arrived.
+    t.vsock.user_tx.mark_vsock_closed();
+    assert!(writer.flush().await.is_err());
 }

@@ -1,3 +1,7 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2027-01-01: flush() no longer waits until
+// the remote has acknowledged everything. Licensed under Apache-2.0 like the rest of librqbit-utp;
+// this notice satisfies section 4(b).
+
 /// The user-facing writer side for uTP stream (UtpStreamWriteHalf).
 /// The user calls AsyncWrite on it to write the data to the stream.
 use std::{
@@ -198,23 +202,17 @@ impl AsyncWrite for UtpStreamWriteHalf {
         Poll::Ready(Ok(count))
     }
 
+    /// Everything written is already on its way: the dispatcher sends it as soon as the window allows.
+    /// Like TCP, this doesn't wait for the remote to acknowledge it. Waiting would limit a writer that
+    /// flushes after every batch (librqbit does) to one batch per round trip.
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        _cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        let mut g = self.user_tx.locked.write();
-
-        if self.user_tx.producer.lock().is_empty() {
-            return Poll::Ready(Ok(()));
-        }
-
-        if g.vsock_closed {
+        if self.user_tx.locked.read().vsock_closed && !self.user_tx.producer.lock().is_empty() {
             return Poll::Ready(Err(std::io::Error::other("socket died")));
         }
-
-        update_optional_waker(&mut g.writer_waker, cx);
-
-        Poll::Pending
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(
