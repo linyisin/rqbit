@@ -8,6 +8,8 @@
 //   - 2026-12-29: tracker tiers are stored; an update that comes after a torrent was deleted
 //     does not bring it back.
 //   - 2026-12-31: stream_all() reads several torrents at once.
+//   - 2027-01-02: a full disk or a save that is cancelled half way can't leave an empty
+//     session.json any more.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -33,7 +35,7 @@ use futures::{StreamExt, stream::BoxStream};
 use itertools::Itertools;
 use librqbit_core::Id20;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tracing::{debug, trace, warn};
 
 use super::{SerializedTorrent, SessionPersistenceStore};
@@ -55,23 +57,39 @@ pub struct JsonSessionPersistenceStore {
     pending_flushes: std::sync::Arc<PendingFlushes>,
     /// qbt-rs: how many changes were made to db_content, and how many of them are on disk.
     changes: AtomicU64,
-    flushed: tokio::sync::Mutex<u64>,
+    flushed: std::sync::Arc<tokio::sync::Mutex<u64>>,
 }
 
 /// qbt-rs: replaces `path` with `content`: afterwards (also after a crash) it has either the old
 /// content or all of the new one.
-async fn write_atomically(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+///
+/// Blocking, in one go, for two reasons. tokio::fs::File::sync_all() drops the error of the write
+/// before it, so on a full disk an empty file replaced the good one. And an async function can be
+/// cancelled between two steps, while the last step still runs in another thread: it could
+/// empty or rename the file that the next save was writing.
+fn write_atomically(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    // Saves of the same file may overlap (after a cancelled one): each has its own file.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let write = async {
-        let mut f = tokio::fs::File::create(&tmp).await?;
-        f.write_all(content).await?;
-        f.sync_all().await?;
-        tokio::fs::rename(&tmp, path).await
+    tmp.push(format!(".{}.tmp", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let write = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
     };
-    write
-        .await
+    write()
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
         .with_context(|| format!("error writing {path:?}"))
+}
+
+/// qbt-rs: [`write_atomically`] in a thread where blocking is fine.
+async fn save(path: PathBuf, content: Vec<u8>) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || write_atomically(&path, &content)).await?
 }
 
 impl std::fmt::Debug for JsonSessionPersistenceStore {
@@ -141,7 +159,7 @@ impl JsonSessionPersistenceStore {
     /// Writes the database, unless a write that started after the caller's change already did.
     async fn flush(&self) -> anyhow::Result<()> {
         let change = self.changes.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut flushed = self.flushed.lock().await;
+        let mut flushed = self.flushed.clone().lock_owned().await;
         if *flushed >= change {
             return Ok(());
         }
@@ -149,8 +167,15 @@ impl JsonSessionPersistenceStore {
         let latest = self.changes.load(Ordering::SeqCst);
         let buf =
             serde_json::to_vec(&*self.db_content.read().await).context("error serializing")?;
-        write_atomically(&self.db_filename, &buf).await?;
-        *flushed = latest;
+        let filename = self.db_filename.clone();
+        // The lock goes along: if this future is dropped, the next save still waits for the write,
+        // so an older list can't replace a newer one.
+        tokio::task::spawn_blocking(move || {
+            write_atomically(&filename, &buf)?;
+            *flushed = latest;
+            anyhow::Ok(())
+        })
+        .await??;
         trace!(filename=?self.db_filename, "wrote persistence");
         Ok(())
     }
@@ -222,7 +247,7 @@ impl JsonSessionPersistenceStore {
             .unwrap_or_default();
 
         if !torrent_bytes.is_empty() {
-            write_atomically(&torrent_bytes_file, &torrent_bytes).await?;
+            save(torrent_bytes_file, torrent_bytes.to_vec()).await?;
         }
 
         self.db_content.write().await.torrents.insert(id, st);
@@ -267,7 +292,7 @@ impl BitVFactory for JsonSessionPersistenceStore {
     ) -> anyhow::Result<Box<dyn BitV>> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
-        write_atomically(&filename, b.as_raw_slice()).await?;
+        save(filename.clone(), b.as_raw_slice().to_vec()).await?;
         trace!(?filename, "stored initial check bitfield");
         Ok(DiskBackedBitV::new(
             filename.clone(),
@@ -364,5 +389,76 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
         self.update_db(id, torrent, false).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn torrent(folder: &str) -> SerializedTorrent {
+        SerializedTorrent {
+            info_hash: Id20::default(),
+            torrent_bytes: Default::default(),
+            trackers: Default::default(),
+            tracker_tiers: None,
+            output_folder: folder.into(),
+            only_files: None,
+            is_paused: false,
+        }
+    }
+
+    /// A save that is cancelled half way (Session::stop does that) goes on in another thread: it
+    /// must not get in the way of the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_saves_leave_a_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            JsonSessionPersistenceStore::new(dir.path().into(), BlockingSpawner::new(2))
+                .await
+                .unwrap(),
+        );
+        // A busy computer: the threads don't run in the order in which they were started.
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for _ in 0..2 * std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            let busy = busy.clone();
+            std::thread::spawn(move || while busy.load(Ordering::Relaxed) {});
+        }
+        let mut broken = Vec::new();
+        for round in 0..400usize {
+            let folder = format!("/{round}/{}", "x".repeat(round * 20));
+            let st = torrent(&folder);
+            store.db_content.write().await.torrents.insert(0, st);
+            let other = store.clone();
+            let cancelled = tokio::spawn(async move { other.flush().await });
+            tokio::time::sleep(Duration::from_micros(round as u64 * 37 % 300)).await;
+            cancelled.abort();
+            let result = store.flush().await;
+            let text = std::fs::read(dir.path().join("session.json")).unwrap();
+            let saved = serde_json::from_slice::<SerializedSessionDatabase>(&text);
+            if !saved.is_ok_and(|s| s.torrents[&0] == torrent(&folder)) || result.is_err() {
+                broken.push((round, text.len(), result.err().map(|e| format!("{e:#}"))));
+            }
+        }
+        busy.store(false, Ordering::Relaxed);
+        assert!(broken.is_empty(), "(round, bytes, error): {broken:?}");
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        write_atomically(&path, b"old").unwrap();
+        // A folder can't be replaced by a file: the last step fails.
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("x"), "x").unwrap();
+        assert!(write_atomically(&folder, b"new").is_err());
+        write_atomically(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, 2, "no temporary files are left");
     }
 }
