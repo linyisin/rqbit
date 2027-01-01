@@ -1,4 +1,5 @@
 // Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-17:
+//   - 2027-01-02: UPnP forwards the UDP port too when uTP is on.
 //   - 2026-12-28: trackers get the bytes received from peers as `downloaded` (upstream #793).
 //   - 2026-12-28: stop() also waits (up to 5 s) for the paused torrents' bitfields to be
 //     written (upstream #735); flush_bitfields() writes them without stopping.
@@ -1234,6 +1235,7 @@ impl Session {
                         },
                     );
                 }
+                let has_utp = listen.utp_socket.is_some();
                 if let Some(utp) = listen.utp_socket.take() {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;
@@ -1257,7 +1259,8 @@ impl Session {
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
                         "upnp_forward",
-                        Self::task_upnp_port_forwarder(announce_port, bind_device),
+                        // qbt-rs: uTP peers come in over UDP.
+                        Self::task_upnp_port_forwarder(announce_port, has_utp, bind_device),
                     );
                 }
                 // qbt-rs: NAT-PMP (RFC 6886) at the default gateway.
@@ -1533,9 +1536,10 @@ impl Session {
 
     async fn task_upnp_port_forwarder(
         port: u16,
+        udp: bool,
         bind_device: Option<BindDevice>,
     ) -> anyhow::Result<()> {
-        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?;
+        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?.and_udp(udp);
         pf.run_forever().await
     }
 

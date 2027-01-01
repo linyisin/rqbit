@@ -28,5 +28,5 @@ librqbit-dualstack-sockets.workspace = true
 socket2.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 tracing-subscriber.workspace = true

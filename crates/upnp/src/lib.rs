@@ -1,3 +1,6 @@
+// Modified by qbt-rs (https://github.com/linyisin/qbt-rs), 2027-01-02: UDP ports can be forwarded too (uTP).
+// Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
+
 use anyhow::{Context, bail};
 use bstr::BStr;
 use futures::{StreamExt, TryFutureExt, stream::FuturesUnordered};
@@ -77,9 +80,25 @@ pub fn get_local_ip_relative_to(
     bail!("couldn't find a local ip address")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protocol {
+    Tcp,
+    Udp,
+}
+
+impl Protocol {
+    fn name(self) -> &'static str {
+        match self {
+            Protocol::Tcp => "TCP",
+            Protocol::Udp => "UDP",
+        }
+    }
+}
+
 async fn forward_port(
     control_url: Url,
     local_ip: IpAddr,
+    protocol: Protocol,
     port: u16,
     lease_duration: Duration,
 ) -> anyhow::Result<()> {
@@ -91,7 +110,7 @@ async fn forward_port(
                 <u:AddPortMapping xmlns:u="{SERVICE_TYPE_WAN_IP_CONNECTION}">
                     <NewRemoteHost></NewRemoteHost>
                     <NewExternalPort>{port}</NewExternalPort>
-                    <NewProtocol>TCP</NewProtocol>
+                    <NewProtocol>{}</NewProtocol>
                     <NewInternalPort>{port}</NewInternalPort>
                     <NewInternalClient>{local_ip}</NewInternalClient>
                     <NewEnabled>1</NewEnabled>
@@ -101,6 +120,7 @@ async fn forward_port(
             </s:Body>
         </s:Envelope>
     "#,
+        protocol.name(),
         lease_duration.as_secs()
     );
 
@@ -130,7 +150,7 @@ async fn forward_port(
     if !status.is_success() {
         bail!("failed port forwarding: {}", status);
     } else {
-        debug!(%local_ip, port, "successfully port forwarded");
+        debug!(%local_ip, ?protocol, port, "successfully port forwarded");
     }
     Ok(())
 }
@@ -384,6 +404,7 @@ impl Default for UpnpPortForwarderOptions {
 
 pub struct UpnpPortForwarder {
     ports: Vec<u16>,
+    udp: bool,
     opts: UpnpPortForwarderOptions,
     bind_device: Option<BindDevice>,
 }
@@ -399,9 +420,16 @@ impl UpnpPortForwarder {
         }
         Ok(Self {
             ports,
+            udp: false,
             opts: opts.unwrap_or_default(),
             bind_device,
         })
+    }
+
+    /// Forward the same ports over UDP too.
+    pub fn and_udp(mut self, udp: bool) -> Self {
+        self.udp = udp;
+        self
     }
 
     async fn parse_endpoint(
@@ -443,24 +471,36 @@ impl UpnpPortForwarder {
         }
     }
 
-    async fn manage_port(&self, control_url: Url, local_ip: IpAddr, port: u16) -> ! {
+    async fn manage_port(
+        &self,
+        control_url: Url,
+        local_ip: IpAddr,
+        protocol: Protocol,
+        port: u16,
+    ) -> ! {
         let lease_duration = self.opts.lease_duration;
         let mut interval = tokio::time::interval(lease_duration / 2);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             interval.tick().await;
-            if let Err(e) = forward_port(control_url.clone(), local_ip, port, lease_duration).await
-            {
-                warn!("failed to forward port: {e:#}");
+            let url = control_url.clone();
+            if let Err(e) = forward_port(url, local_ip, protocol, port, lease_duration).await {
+                warn!(?protocol, "failed to forward port: {e:#}");
             }
         }
     }
 
     async fn manage_service(&self, control_url: Url, local_ip: IpAddr) -> anyhow::Result<()> {
-        futures::future::join_all(self.ports.iter().cloned().map(|port| {
-            self.manage_port(control_url.clone(), local_ip, port)
-                .instrument(debug_span!("manage_port", port = port))
+        let protocols: &[Protocol] = match self.udp {
+            true => &[Protocol::Tcp, Protocol::Udp],
+            false => &[Protocol::Tcp],
+        };
+        // Separately: a router that refuses one may still accept the other.
+        let mappings = (self.ports.iter()).flat_map(|port| protocols.iter().map(|p| (*p, *port)));
+        futures::future::join_all(mappings.map(|(protocol, port)| {
+            self.manage_port(control_url.clone(), local_ip, protocol, port)
+                .instrument(debug_span!("manage_port", ?protocol, port))
         }))
         .await;
         Ok(())
@@ -578,5 +618,48 @@ mod tests {
             }],
         };
         assert_eq!(actual, expected);
+    }
+
+    /// A router that answers every request, and the protocols and ports it was asked for.
+    async fn forwarded(udp: bool, expected: usize) -> Vec<(String, String)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/control", router.local_addr().unwrap());
+        let forwarder = crate::UpnpPortForwarder::new(vec![6881], None, None)
+            .unwrap()
+            .and_udp(udp);
+        let asking = forwarder.manage_service(url.parse().unwrap(), "192.0.2.1".parse().unwrap());
+        let answering = async {
+            let mut asked = Vec::new();
+            while asked.len() < expected {
+                let (mut stream, _) = router.accept().await.unwrap();
+                let mut request = String::new();
+                while !request.contains("</s:Envelope>") {
+                    let mut buf = [0; 4096];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    request.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+                }
+                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(reply).await.unwrap();
+                let field = |name: &str| {
+                    let rest = request.split_once(&format!("<{name}>")).unwrap().1;
+                    rest.split_once("</").unwrap().0.to_string()
+                };
+                asked.push((field("NewProtocol"), field("NewExternalPort")));
+            }
+            asked.sort();
+            asked
+        };
+        tokio::select! {
+            _ = asking => unreachable!(),
+            asked = answering => asked,
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_is_forwarded_if_wanted() {
+        let port = |protocol: &str| (protocol.to_string(), "6881".to_string());
+        assert_eq!(forwarded(false, 1).await, [port("TCP")]);
+        assert_eq!(forwarded(true, 2).await, [port("TCP"), port("UDP")]);
     }
 }
