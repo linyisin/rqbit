@@ -158,6 +158,11 @@ impl PollSendToVectored for MockUtpTransport {
     }
 }
 
+/// The error that a real socket reports on this platform.
+fn message_too_long() -> std::io::Error {
+    std::io::Error::from_raw_os_error(if cfg!(windows) { 10040 } else { libc::EMSGSIZE })
+}
+
 #[derive(Default)]
 struct RememberingTransportLocked {
     messages: Vec<Msg>,
@@ -192,12 +197,12 @@ impl RememberingTransport {
     pub fn send(&self, addr: SocketAddr, buf: &[u8]) -> std::io::Result<()> {
         let mut g = self.locked.lock();
         if g.dont_fragment && g.max_probe_len.is_some_and(|l| buf.len() > l) {
-            return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+            return Err(message_too_long());
         }
         if g.max_payload_len.is_some_and(|l| buf.len() > l) {
             // NOTE: we STILL push the message so that we can detect it later.
             g.messages.push((addr, buf.to_owned()));
-            return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+            return Err(message_too_long());
         }
         g.messages.push((addr, buf.to_owned()));
         Ok(())

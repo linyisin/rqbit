@@ -304,7 +304,7 @@ macro_rules! send_data {
                     // The system has learned in the meantime that the probe doesn't fit. It was sent
                     // before, so it has to be the same bytes again, in fragments.
                     Err(e)
-                        if e.raw_os_error() == Some(libc::EMSGSIZE)
+                        if is_message_too_long(&e)
                             && $segment_iter_item.is_mtu_probe()
                             && $segment_iter_item.send_count() > 0 =>
                     {
@@ -355,6 +355,14 @@ macro_rules! send_data {
         };
         tmp_closure()
     }};
+}
+
+/// The system refused a packet that must not be fragmented because it knows that it doesn't fit.
+fn is_message_too_long(e: &std::io::Error) -> bool {
+    // Sockets on Windows report WSAEMSGSIZE; libc's constant is the one of the C library.
+    const WSAEMSGSIZE: i32 = 10040;
+    let code = e.raw_os_error();
+    code == Some(libc::EMSGSIZE) || (cfg!(windows) && code == Some(WSAEMSGSIZE))
 }
 
 impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
@@ -651,7 +659,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                     break;
                 }
                 // If we couldn't send due to message size, we need to tweak MTU if possible and then retry.
-                Err(Error::Send(source)) if source.raw_os_error() == Some(libc::EMSGSIZE) => {
+                Err(Error::Send(source)) if is_message_too_long(&source) => {
                     let seq_nr = item.seq_nr();
                     let size = item.payload_size();
                     debug!(
