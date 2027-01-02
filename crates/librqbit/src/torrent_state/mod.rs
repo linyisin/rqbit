@@ -19,6 +19,7 @@
 //   - 2026-11-26: the tracker list can change while running (ManagedTorrentShared::trackers is
 //     behind a lock; trackers(); see Session::set_trackers).
 //   - 2026-11-27: content_root(); save_path() works with any content layout.
+//   - 2027-01-02: content_root() also finds the folder older versions gave a list of one file.
 //   - 2026-12-25: sync_file_names() (".!qB" extension, ".unwanted" folder, preallocating files
 //     that get selected); update_only_files() calls it.
 //   - 2026-12-26: export_torrent_bytes() (qBittorrent's "Export .torrent").
@@ -352,14 +353,17 @@ impl ManagedTorrent {
         let output = self.output_folder();
         let metadata = self.metadata.load();
         let m = metadata.as_ref()?;
-        let candidate = crate::session::default_subfolder_for_torrent(
+        let own = crate::session::default_subfolder_for_torrent(
             &m.info,
             self.shared.magnet_name.as_deref(),
-        )
-        .ok()
-        .flatten()
-        .or_else(|| crate::session::single_file_root(&m.info))?;
-        output.ends_with(&candidate).then_some(candidate)
+        );
+        // A torrent with a list of one file could get a folder named after the file before
+        // 2027-01-02, so look for both.
+        own.ok()
+            .flatten()
+            .into_iter()
+            .chain(crate::session::single_file_root(&m.info))
+            .find(|candidate| output.ends_with(candidate))
     }
 
     /// qbt-rs: the "save path" in qBittorrent terms: the output folder without the torrent's own

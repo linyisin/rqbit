@@ -63,6 +63,8 @@
 //   - 2026-12-31: torrents are found by info hash without looking through all of them;
 //     take_changed_torrents(), torrent_count(); a session is restored on all threads.
 //   - 2026-12-31: disk_stats() (qBittorrent's "Performance statistics").
+//   - 2027-01-02: a torrent made from a folder with one file in it keeps that folder
+//     (default_subfolder_for_torrent). Torrents already in the session stay where they are.
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use std::{
@@ -2826,7 +2828,9 @@ pub(crate) struct ResolveMagnetResult {
 /// the torrent name (or magnet name, or longest file stem).
 ///
 /// qbt-rs: moved out of `Session` so that ManagedTorrent::save_path() and
-/// Session::move_storage() can use it too. Behaviour unchanged.
+/// Session::move_storage() can use it too. 2027-01-02: a list of files with one file in it is
+/// not a single-file torrent (before, such a torrent's file went right into the save path, where
+/// other clients don't look for it).
 pub(crate) fn default_subfolder_for_torrent(
     info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
     magnet_name: Option<&str>,
@@ -2835,7 +2839,7 @@ pub(crate) fn default_subfolder_for_torrent(
         .iter_file_details()
         .map(|fd| Ok((fd.filename.to_pathbuf(), fd.len)))
         .collect::<anyhow::Result<Vec<(PathBuf, u64)>>>()?;
-    if files.len() < 2 {
+    if !info.info().is_multi_file() {
         return Ok(None);
     }
 

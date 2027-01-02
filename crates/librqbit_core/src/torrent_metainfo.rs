@@ -2,6 +2,7 @@
 // torrents (BEP 52): "meta version" / "file tree" fields, SHA-256 info hash, implicit padding
 // between v2 files, piece layer loading (attach_piece_layers) and v2 validation rules.
 // 2026-12-29: names from the torrent are made valid for Windows (os_file_name()).
+// 2027-01-02: is_multi_file().
 // Licensed under Apache-2.0 like the rest of rqbit; this notice satisfies section 4(b).
 
 use bencode::WithRawBytes;
@@ -608,6 +609,19 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
             && self.file_tree.is_some()
     }
 
+    /// qbt-rs: whether the files belong in a folder named after the torrent. It depends on how the
+    /// torrent was made, not on how many files there are (libtorrent: torrent_info.cpp,
+    /// extract_files and extract_files2): a v1 or hybrid torrent has a list of files, which may
+    /// hold just one; a v2-only torrent is a single file if that is all there is at the top of
+    /// its file tree.
+    pub fn is_multi_file(&self) -> bool {
+        if self.files.is_some() || self.length.is_some() {
+            return self.files.is_some();
+        }
+        let files = self.file_tree.as_ref().map(|t| t.files.as_slice());
+        !matches!(files, Some([only]) if only.path.len() == 1)
+    }
+
     /// qbt-rs: BEP 52 rules for v2-only torrents (libtorrent: extract_single_file2,
     /// parse_info_section).
     fn validate_v2(&self) -> crate::Result<()> {
@@ -1132,6 +1146,31 @@ mod v2_tests {
             v.v2_hashes().unwrap().num_pieces(),
             v.lengths().total_pieces() as usize
         );
+    }
+
+    #[test]
+    fn multi_file_depends_on_how_the_files_are_listed() {
+        let multi = |bytes: &[u8]| {
+            let info: TorrentMetaV1Info<ByteBuf<'_>> = bencode::from_bytes(bytes).unwrap();
+            info.is_multi_file()
+        };
+        let pieces = "6:pieces0:";
+        let v1 = |files: &str| format!("d{files}4:name1:n12:piece lengthi16384e{pieces}e");
+        assert!(!multi(v1("6:lengthi1e").as_bytes()));
+        assert!(
+            multi(v1("5:filesld6:lengthi1e4:pathl1:aeee").as_bytes()),
+            "a list with one file"
+        );
+        let file = "d0:d6:lengthi0eee";
+        let v2 = |tree: &str| {
+            format!("d9:file tree{tree}12:meta versioni2e4:name1:n12:piece lengthi16384ee")
+        };
+        assert!(!multi(v2(&format!("d1:a{file}e")).as_bytes()));
+        assert!(
+            multi(v2(&format!("d1:bd1:a{file}ee")).as_bytes()),
+            "in a folder"
+        );
+        assert!(multi(v2(&format!("d1:a{file}1:b{file}e")).as_bytes()));
     }
 
     #[test]

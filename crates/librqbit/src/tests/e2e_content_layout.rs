@@ -1,6 +1,7 @@
 // Added by qbt-rs (https://github.com/linyisin/qbt-rs), 2026-11-27: tests for
 // AddTorrentOptions::content_layout (qBittorrent's torrent content layout), the save path and
-// move_storage() with each layout. Licensed under Apache-2.0 like the rest of rqbit.
+// move_storage() with each layout. 2027-01-02: a file list with one file is a multi-file torrent, and
+// torrents added before that stay where they are. Licensed under Apache-2.0 like the rest of rqbit.
 
 use std::{path::Path, time::Duration};
 
@@ -45,6 +46,11 @@ async fn content_layout() -> anyhow::Result<()> {
     create_new_file_with_random_content(&single, 20 * 1024);
     let multi_bytes = torrent_bytes(&multi).await?;
     let single_bytes = torrent_bytes(&single).await?;
+    // A folder with one file in it: a file list, so it isn't a single-file torrent.
+    let alone = src.path().join("單集");
+    std::fs::create_dir_all(&alone).unwrap();
+    create_new_file_with_random_content(&alone.join("第一集.mkv"), 20 * 1024);
+    let alone_bytes = torrent_bytes(&alone).await?;
 
     let dir = tempfile::TempDir::with_prefix("rqbit_layout").unwrap();
     let session = Session::new_with_opts(
@@ -60,13 +66,16 @@ async fn content_layout() -> anyhow::Result<()> {
     .await?;
 
     // (torrent, layout, folder the files go into relative to the save path)
-    let cases: [(&bytes::Bytes, ContentLayout, Option<&str>); 6] = [
+    let cases: [(&bytes::Bytes, ContentLayout, Option<&str>); 9] = [
         (&multi_bytes, ContentLayout::Original, Some("合集")),
         (&multi_bytes, ContentLayout::Subfolder, Some("合集")),
         (&multi_bytes, ContentLayout::NoSubfolder, None),
         (&single_bytes, ContentLayout::Original, None),
         (&single_bytes, ContentLayout::Subfolder, Some("影片")),
         (&single_bytes, ContentLayout::NoSubfolder, None),
+        (&alone_bytes, ContentLayout::Original, Some("單集")),
+        (&alone_bytes, ContentLayout::Subfolder, Some("單集")),
+        (&alone_bytes, ContentLayout::NoSubfolder, None),
     ];
     for (i, (bytes, layout, root)) in cases.into_iter().enumerate() {
         let save = dir.path().join(format!("case{i}"));
@@ -107,6 +116,7 @@ async fn content_layout() -> anyhow::Result<()> {
     for (bytes, layout, file) in [
         (&multi_bytes, ContentLayout::NoSubfolder, "一.bin"),
         (&single_bytes, ContentLayout::Subfolder, "影片/影片.mkv"),
+        (&alone_bytes, ContentLayout::Original, "單集/第一集.mkv"),
     ] {
         let save = dir.path().join("before");
         let target = dir.path().join(format!("after-{layout:?}"));
@@ -140,6 +150,28 @@ async fn content_layout() -> anyhow::Result<()> {
             target.join(file).exists(),
             "{layout:?}: {file} under the new save path"
         );
+        session.delete(handle.id().into(), false).await?;
+    }
+
+    // Before 2027-01-02 such a torrent had no folder ("Original") or one named after the file
+    // ("Subfolder"). The output folder is what was saved, so they are still found there.
+    for (folder, root) in [("old", None), ("old/第一集", Some("第一集"))] {
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(alone_bytes.clone()),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    disable_trackers: true,
+                    output_folder: Some(dir.path().join(folder).display().to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("handle")?;
+        assert_eq!(handle.output_folder(), dir.path().join(folder));
+        assert_eq!(handle.content_root().as_deref(), root.map(Path::new));
+        assert_eq!(handle.save_path(), dir.path().join("old"));
         session.delete(handle.id().into(), false).await?;
     }
     Ok(())
